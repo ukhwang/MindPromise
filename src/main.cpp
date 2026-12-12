@@ -108,6 +108,7 @@ bool demoAlert = false;        // 시연 알림이면 checkAlerts가 끄지 않�
 bool alertSnoozed = false;     // 10분 뒤 다시 알림 (그동안 화면 알림 숨김)
 bool returnToRest = false;     // 회전 중이라 쉬는 칸으로 못 갔으면, 끝나고 다시 시도
 bool pendingSound = false;     // 알림 칸으로 회전 중. 칸에 도착한 뒤 loop()에서 소리를 낸다
+bool expMoving = false;        // 실험 탭에서 돌리는 중 (끝나면 걸음 위치로 지금 칸을 다시 계산)
 unsigned long lastRemindMs = 0;
 bool homingFailed = false;
 bool mp3Checked = false;       // 재생 확인 가능 여부. IO_2 배선은 BUSY 선이 없어 확인할 수 없으므로 항상 false
@@ -832,6 +833,50 @@ const char PAGE_HTML[] PROGMEM = R"HTML(<!DOCTYPE html>
       <div class="kv"><span>소리</span><b>MP3 + 스피커</b></div>
     </div>
   </section>
+
+  <section class="tab" id="tab-exp">
+    <div class="card">
+      <h2>모터 상태</h2>
+      <p class="hint">이 탭을 보는 동안 1초마다 새로 읽어요. 모터가 도는데 "걸음 위치"가 그대로면, ESP32가 아니라 배선 쪽(잡음)에서 도는 거예요.</p>
+      <div class="kv"><span>걸음 위치</span><b id="expPos">-</b></div>
+      <div class="kv"><span>남은 걸음</span><b id="expToGo">-</b></div>
+      <div class="kv"><span>돌고 있나요</span><b id="expRun">-</b></div>
+      <div class="kv"><span>지금 칸</span><b id="expSlot">-</b></div>
+      <div class="kv"><span>켜진 뒤 시간</span><b id="expUp">-</b></div>
+    </div>
+
+    <div class="card">
+      <h2>모터 돌리기</h2>
+      <p class="hint">"멈추기"를 누를 때까지 계속 돌아요. 돌린 뒤에는 칸 위치가 틀어지니, 끝나면 전원을 끄고 손으로 7번 칸에 맞춰 주세요.</p>
+      <div class="row">
+        <button class="btn" id="btnExpFwd" type="button">계속 돌리기 (앞)</button>
+        <button class="btn gray" id="btnExpRev" type="button">계속 돌리기 (뒤)</button>
+      </div>
+      <button class="btn" id="btnExpStop" type="button" style="background:var(--red)">모터 멈추기</button>
+    </div>
+
+    <div class="card">
+      <h2>몇 도 돌리기</h2>
+      <p class="hint">-720 ~ 720도. 지금은 풀스텝이라 1.8도 단위로 돌아요 (한 칸 = 45도).</p>
+      <div class="row">
+        <input type="number" id="expDeg" value="45" min="-720" max="720" step="1" style="flex:1">
+        <button class="btn small" id="btnExpDeg" type="button">돌리기</button>
+      </div>
+      <div class="row" style="flex-wrap:wrap;margin-top:10px">
+        <button class="btn small gray expPreset" data-deg="45" type="button">45도</button>
+        <button class="btn small gray expPreset" data-deg="90" type="button">90도</button>
+        <button class="btn small gray expPreset" data-deg="180" type="button">180도</button>
+        <button class="btn small gray expPreset" data-deg="360" type="button">360도</button>
+        <button class="btn small gray expPreset" data-deg="-45" type="button">-45도</button>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>음성 내기</h2>
+      <p class="hint">MP3 모듈 IO_2에 "짧게 누름" 신호를 한 번 보내요. 재생됐는지는 귀로 확인해 주세요. (설정의 소리 켜기와 상관없이 보내요)</p>
+      <button class="btn green" id="btnExpSound" type="button">음성 내기</button>
+    </div>
+  </section>
 </div>
 
 <nav>
@@ -840,6 +885,7 @@ const char PAGE_HTML[] PROGMEM = R"HTML(<!DOCTYPE html>
   <button data-tab="schedule"><span class="ic">▦</span>시간표</button>
   <button data-tab="chat"><span class="ic">◯</span>채팅</button>
   <button data-tab="settings"><span class="ic">⚙</span>설정</button>
+  <button data-tab="exp"><span class="ic">◆</span>실험</button>
 </nav>
 <div class="toast" id="toast"></div>
 <script>
@@ -1366,6 +1412,36 @@ renderSchedule();
 renderPreview();
 refreshStatus();
 setInterval(refreshStatus, 5000);
+
+// ---------- 실험 탭 ----------
+function expRefresh() {
+  fetch("/api/exp/status").then(function (r) { return r.json(); }).then(function (d) {
+    document.getElementById("expPos").textContent = d.pos + " 걸음";
+    document.getElementById("expToGo").textContent = d.running ? (Math.abs(d.toGo) > 100000 ? "계속" : d.toGo + " 걸음") : "0 걸음";
+    document.getElementById("expRun").textContent = d.running ? "돌고 있어요" : "멈춤";
+    document.getElementById("expSlot").textContent = d.slot > 0 ? d.slot + "번 칸" : "모름 (칸 사이)";
+    document.getElementById("expUp").textContent = d.uptime + "초";
+  }).catch(function () {});
+}
+function expSend(path, body) {
+  post(path, body).then(function (r) { return r.text(); }).then(function (t) {
+    toast(t);
+    expRefresh();
+  }).catch(function () { toast("약통과 연결이 안 돼요"); });
+}
+document.getElementById("btnExpFwd").addEventListener("click", function () { expSend("/api/exp/run", "dir=1"); });
+document.getElementById("btnExpRev").addEventListener("click", function () { expSend("/api/exp/run", "dir=-1"); });
+document.getElementById("btnExpStop").addEventListener("click", function () { expSend("/api/exp/stop", ""); });
+document.getElementById("btnExpDeg").addEventListener("click", function () {
+  expSend("/api/exp/deg", "deg=" + encodeURIComponent(document.getElementById("expDeg").value));
+});
+document.querySelectorAll(".expPreset").forEach(function (b) {
+  b.addEventListener("click", function () { expSend("/api/exp/deg", "deg=" + b.dataset.deg); });
+});
+document.getElementById("btnExpSound").addEventListener("click", function () { expSend("/api/exp/sound", ""); });
+setInterval(function () {
+  if (document.getElementById("tab-exp").classList.contains("on")) expRefresh();
+}, 1000);
 // 스크린샷용: ?shot=status|alert|register|schedule|chat|settings
 const shot = new URLSearchParams(location.search).get("shot");
 if (shot === "alert") {
@@ -1535,6 +1611,81 @@ void handleRotate() {
   if (slot < 0 || slot >= SLOT_COUNT) { server.send(400, "text/plain", "bad slot"); return; }
   rotateToSlot(slot);
   server.send(200, "text/plain", "ok");
+}
+
+// ---------- 실험 탭 (모터·소리 시험용) ----------
+// 걸음 위치가 칸 경계에 딱 맞으면 그 칸(0~7), 아니면 -1(칸 사이)
+int slotFromPosition() {
+  long cur = stepper.currentPosition() % STEPS_PER_REV;
+  if (cur < 0) cur += STEPS_PER_REV;
+  if (cur % STEPS_PER_SLOT != 0) return -1;
+  return (int)(cur / STEPS_PER_SLOT);
+}
+
+// 계속 돌리기: dir=1 앞으로, dir=-1 뒤로. "멈추기"를 누를 때까지 돈다.
+void handleExpRun() {
+  int dir = server.arg("dir").toInt() < 0 ? -1 : 1;
+  digitalWrite(PIN_ENABLE, LOW);
+  targetSlot = -1;
+  currentSlot = -1;
+  expMoving = true;
+  stepper.move(dir * 1000000L);
+  Serial.printf("[EXP] run dir=%d pos=%ld\n", dir, stepper.currentPosition());
+  server.send(200, "text/plain", dir > 0 ? "앞으로 계속 돌려요" : "뒤로 계속 돌려요");
+}
+
+// 멈추기: 남은 걸음을 바로 지운다 (감속 없이 즉시 정지)
+void handleExpStop() {
+  stepper.setCurrentPosition(stepper.currentPosition());
+  targetSlot = -1;
+  returnToRest = false;
+  expMoving = false;
+  currentSlot = slotFromPosition();
+  Serial.printf("[EXP] stop pos=%ld\n", stepper.currentPosition());
+  server.send(200, "text/plain", "멈췄어요");
+}
+
+// 몇 도 돌리기: deg는 -720 ~ 720. 풀스텝이면 1.8도 단위로 반올림된다.
+void handleExpDeg() {
+  if (stepper.isRunning()) { server.send(200, "text/plain", "모터가 도는 중이에요. 먼저 멈춰 주세요"); return; }
+  int deg = server.arg("deg").toInt();
+  if (deg < -720 || deg > 720) { server.send(400, "text/plain", "-720 ~ 720도만 돼요"); return; }
+  long steps = lround((double)deg * STEPS_PER_REV / 360.0);
+  if (steps == 0) { server.send(200, "text/plain", "0걸음이라 안 돌아요"); return; }
+  digitalWrite(PIN_ENABLE, LOW);
+  targetSlot = -1;
+  currentSlot = -1;
+  expMoving = true;
+  stepper.move(steps);
+  Serial.printf("[EXP] deg=%d steps=%ld pos=%ld\n", deg, steps, stepper.currentPosition());
+  String msg = String(steps * 360.0 / STEPS_PER_REV, 1) + "도(" + String(steps) + "걸음) 돌려요";
+  server.send(200, "text/plain", msg);
+}
+
+// 음성 내기: 설정의 "소리 켜기"와 상관없이 IO_2 신호를 한 번 보낸다
+void handleExpSound() {
+  bool was = soundOn;
+  soundOn = true;
+  playReminder();
+  soundOn = was;
+  Serial.println("[EXP] sound pulse");
+  server.send(200, "text/plain", "재생 신호를 보냈어요. 소리가 났는지 들어 주세요");
+}
+
+// 실험 탭 상태: ESP32가 지금까지 보낸 걸음 위치 등
+void handleExpStatus() {
+  JsonDocument doc;
+  doc["pos"] = stepper.currentPosition();
+  doc["target"] = stepper.targetPosition();
+  doc["toGo"] = stepper.distanceToGo();
+  doc["running"] = stepper.isRunning();
+  doc["speed"] = stepper.speed();
+  doc["slot"] = currentSlot + 1;  // 0 = 모름/칸 사이
+  doc["stepsPerRev"] = STEPS_PER_REV;
+  doc["uptime"] = millis() / 1000;
+  String out;
+  serializeJson(doc, out);
+  server.send(200, "application/json", out);
 }
 
 void handleSnooze() {
@@ -1713,6 +1864,11 @@ void setup() {
   server.on("/api/time", HTTP_POST, handleTime);
   server.on("/api/wifi", HTTP_POST, handleWifi);
   server.on("/api/demo", HTTP_POST, handleDemo);
+  server.on("/api/exp/run", HTTP_POST, handleExpRun);
+  server.on("/api/exp/stop", HTTP_POST, handleExpStop);
+  server.on("/api/exp/deg", HTTP_POST, handleExpDeg);
+  server.on("/api/exp/sound", HTTP_POST, handleExpSound);
+  server.on("/api/exp/status", handleExpStatus);
   server.begin();
   Serial.println("Web server started");
 
@@ -1726,6 +1882,12 @@ void setup() {
 void loop() {
   server.handleClient();
   stepper.run();
+
+  // 실험 탭에서 돌린 게 끝나면 걸음 위치로 지금 칸을 다시 계산한다
+  if (expMoving && !stepper.isRunning()) {
+    expMoving = false;
+    currentSlot = slotFromPosition();
+  }
 
   // 회전이 끝나면 지금 칸을 갱신한다
   if (!stepper.isRunning() && targetSlot >= 0) {
