@@ -801,6 +801,7 @@ const char PAGE_HTML[] PROGMEM = R"HTML(<!DOCTYPE html>
     <div class="notice">
       <b>AI는 기록에 있는 내용으로만 대답해요.</b><br>
       약을 먹어도 되는지, 끊어도 되는지, 두 배로 먹어도 되는지는 말하지 않아요. 그런 건 약사나 의사에게 물어보세요.<br>
+      설정에서 Gemini API 키를 넣으면 AI가 복용 기록 기준으로 답해요. 키가 없으면 기록 규칙으로만 답해요.<br>
       채팅은 폰 인터넷이 될 때만 돼요.
     </div>
     <div class="msgs" id="msgs"></div>
@@ -845,6 +846,17 @@ const char PAGE_HTML[] PROGMEM = R"HTML(<!DOCTYPE html>
       <input type="password" id="wpass" placeholder="비밀번호">
       <button class="btn" id="btnSaveWifi">와이파이 저장하고 다시 시작</button>
       <button class="btn gray" id="btnClearWifi">저장된 와이파이 지우기 (AP만 쓰기)</button>
+    </div>
+
+    <div class="card">
+      <h2>AI 채팅 (Gemini)</h2>
+      <p class="hint">키를 넣으면 채팅에서 AI가 복용 기록 기준으로 답해요. 키는 이 폰에만 저장되고 약통으로 보내지 않아요. 폰 인터넷이 될 때만 돼요.</p>
+      <label class="f">Gemini API 키</label>
+      <input type="password" id="geminiKey" placeholder="AIza..." autocomplete="off">
+      <label class="f">모델 이름</label>
+      <input type="text" id="geminiModel" placeholder="gemini-4-hydrogen" autocomplete="off">
+      <button class="btn" id="btnSaveAi">AI 설정 저장</button>
+      <p class="hint" id="aiMsg"></p>
     </div>
 
     <div class="card">
@@ -1197,7 +1209,10 @@ document.getElementById("btnSaveWifi").addEventListener("click", function () {
     .then(function () { toast("저장했어요. 약통이 다시 시작해요"); });
 });
 
-// ---------- AI 채팅: DB 기록으로만 답한다 (규칙 기반; 진짜 AI 연결은 폰이 Gemini API로, V2) ----------
+// ---------- AI 채팅: DB 기록으로만 답한다 ----------
+// 설정에 Gemini API 키가 있으면 폰이 직접 Gemini를 부른다 (키는 폰 localStorage에만, ESP32로 안 감).
+// 키가 없거나 인터넷이 안 되면 아래 규칙 기반 답변으로 떨어진다.
+// 의료 조언 질문(두 배, 효능 등)은 AI에 보내지 않고 고정 답변으로 막는다.
 function replyFor(q) {
   const base = " (" + (DB.today ? DB.today + " " : "") + (DB.now || "") + " 기준)";
   if (/두 배|두배|두 번|두번/.test(q)) return "두 배로 먹지 마세요. 의사나 약사에게 물어보세요.";
@@ -1238,19 +1253,113 @@ function addMsg(who, text) {
   el.className = "msg " + who;
   el.textContent = text; // textContent만 쓴다 (XSS 방지)
   if (who === "ai") {
+    const d = new Date();
     const ts = document.createElement("span");
-    ts.className = "ts"; ts.textContent = "12/10 16:20 기준";
+    ts.className = "ts";
+    ts.textContent = (d.getMonth() + 1) + "/" + d.getDate() + " " +
+      String(d.getHours()).padStart(2, "0") + ":" + String(d.getMinutes()).padStart(2, "0") + " 기준";
     el.appendChild(ts);
   }
   document.getElementById("msgs").appendChild(el);
   el.scrollIntoView({ block: "nearest" });
+  return el;
+}
+// 복용 기록 DB를 AI에게 줄 텍스트로 바꾼다. 이 내용 밖의 답은 금지한다.
+function dbContextText() {
+  const stateKo = { taken: "먹음", missed: "놓침", next: "다음 약", planned: "예정", rest: "쉬는 칸" };
+  const lines = [];
+  lines.push("기준 시각: " + (DB.today || "날짜 모름") + " " + (DB.now || ""));
+  lines.push("약 이름: " + (DB.medName || "등록 안 됨"));
+  lines.push("복용 방식: " + (DB.pattern === "2x3" ? "하루 2알 × 3일" : "하루 1알 × 6일"));
+  lines.push("지금 칸: " + (DB.currentSlot || "모름") + "번");
+  (DB.slots || []).forEach(function (s) {
+    if (s.state === "rest") { lines.push(s.n + "번 칸: 쉬는 칸"); return; }
+    lines.push(s.n + "번 칸: " + (s.date || "날짜 없음") + " " + (s.time || "") +
+      ", 상태 " + (stateKo[s.state] || s.state) +
+      (s.takenAt ? ", 먹은 시각 " + s.takenAt : ""));
+  });
+  if (DB.events && DB.events.length) {
+    lines.push("최근 기록:");
+    DB.events.slice(-10).forEach(function (e) { lines.push("- " + JSON.stringify(e)); });
+  }
+  return lines.join("\n");
+}
+let chatHistory = [];
+function askGemini(q) {
+  const key = localStorage.getItem("geminiKey") || "";
+  const model = localStorage.getItem("geminiModel") || "gemini-4-hydrogen";
+  const sys = "너는 마음약속 약통의 복용 기록 안내 AI다. 아래 [복용 기록 DB]에 있는 내용으로만 답한다.\n" +
+    "규칙:\n" +
+    "1. DB에 없는 내용은 모른다고 말한다. 지어내지 않는다.\n" +
+    "2. 약 효능, 먹어도 되는지, 용량 변경, 부작용 같은 의료 조언은 절대 하지 않는다. 약사나 의사에게 물어보라고 안내한다.\n" +
+    "3. 날짜, 시간, 칸 번호를 DB 그대로 정확히 말한다.\n" +
+    "4. 짧고 쉬운 한국어로 답한다.\n" +
+    "5. 답 끝에 기준 시각을 말한다.\n\n[복용 기록 DB]\n" + dbContextText();
+  const contents = chatHistory.slice(-6).concat([{ role: "user", parts: [{ text: q }] }]);
+  return fetch("https://generativelanguage.googleapis.com/v1beta/models/" +
+      encodeURIComponent(model) + ":generateContent", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "x-goog-api-key": key },
+    body: JSON.stringify({
+      systemInstruction: { parts: [{ text: sys }] },
+      contents: contents,
+      generationConfig: { temperature: 0.2, maxOutputTokens: 500 }
+    })
+  }).then(function (r) {
+    if (!r.ok) throw new Error("gemini " + r.status);
+    return r.json();
+  }).then(function (d) {
+    const parts = d && d.candidates && d.candidates[0] && d.candidates[0].content &&
+      d.candidates[0].content.parts;
+    const text = parts ? parts.map(function (p) { return p.text || ""; }).join("").trim() : "";
+    if (!text) throw new Error("empty");
+    return text;
+  });
 }
 function ask(q) {
   if (!q.trim()) return;
   addMsg("me", q);
   document.getElementById("chatInput").value = "";
-  setTimeout(function () { addMsg("ai", replyFor(q)); }, 500);
+  // 의료 조언 질문은 AI에 보내지 않고 고정 답변으로 막는다
+  if (/두 배|두배|두 번|두번|먹어도 돼|끊어|끊어도|효능|효과|부작용|괜찮아/.test(q)) {
+    setTimeout(function () { addMsg("ai", replyFor(q)); }, 300);
+    return;
+  }
+  const key = localStorage.getItem("geminiKey") || "";
+  if (!key) {
+    setTimeout(function () { addMsg("ai", replyFor(q)); }, 300);
+    return;
+  }
+  const pending = addMsg("ai", "기록 확인 중이에요...");
+  askGemini(q).then(function (text) {
+    pending.firstChild.textContent = text;
+    chatHistory.push({ role: "user", parts: [{ text: q }] });
+    chatHistory.push({ role: "model", parts: [{ text: text }] });
+  }).catch(function () {
+    pending.firstChild.textContent = replyFor(q) +
+      " (AI 연결이 안 돼서 기록으로만 답했어요. 폰 인터넷과 설정의 API 키를 확인해 주세요.)";
+  });
 }
+// 설정 탭 AI 키: 폰 localStorage에만 저장한다 (ESP32로 보내지 않음)
+(function initAiSettings() {
+  const k = localStorage.getItem("geminiKey") || "";
+  const m = localStorage.getItem("geminiModel") || "gemini-4-hydrogen";
+  document.getElementById("geminiKey").value = k;
+  document.getElementById("geminiModel").value = m;
+  document.getElementById("aiMsg").textContent = k ?
+    "키가 저장돼 있어요. 채팅에서 AI가 답해요." :
+    "키가 없으면 기록 규칙으로만 답해요.";
+})();
+document.getElementById("btnSaveAi").addEventListener("click", function () {
+  const k = document.getElementById("geminiKey").value.trim();
+  const m = document.getElementById("geminiModel").value.trim() || "gemini-4-hydrogen";
+  if (k) localStorage.setItem("geminiKey", k); else localStorage.removeItem("geminiKey");
+  localStorage.setItem("geminiModel", m);
+  document.getElementById("aiMsg").textContent = k ?
+    "저장했어요. 채팅에서 AI가 답해요." :
+    "키를 지웠어요. 기록 규칙으로만 답해요.";
+  toast("AI 설정을 저장했어요");
+});
 document.getElementById("btnSend").addEventListener("click", function () {
   ask(document.getElementById("chatInput").value);
 });
