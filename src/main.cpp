@@ -13,12 +13,14 @@
  *  - "먹었어요"를 누르면 기록하고 7번으로 돌아간다.
  *  - 60분이 지나면 "놓침"으로 기록하고 7번으로 돌아간다.
  *
- * 부품 (2026-11-09 디바이스마트 구매 목록 기준):
- *  - ESP32 WROOM-32E 보드
- *  - NEMA17 스텝모터 + A4988 드라이버 (1/16 마이크로스텝)
+ * 부품 (2026-11-09 디바이스마트 구매 목록 기준, 2026-12-12 실제 배선 기준):
+ *  - ESP32 WROOM-32E 보드 (USB로 전원)
+ *  - NEMA17(17HS8401) 스텝모터 + A4988 드라이버 (MS1~3 비움 = 풀스텝)
  *  - Mini MP3 모듈(KE0092) + MicroSD 8GB + 40mm 스피커 3W
- *  - 12V 3A 아답터 + LM2596 컨버터 (12V -> 5V)
- *  - 마이크로스위치 (원점 확인용 1개), 택트 스위치 2개
+ *    → IO_2 버튼 입력으로 재생 (시리얼·BUSY 선 없음, 볼륨 조절·재생 확인 불가)
+ *  - 12V 3A 아답터 → A4988 모터 전원(VMOT)에만
+ *  - 원점 마이크로스위치·택트 스위치는 현재 배선에 없음
+ *    (원점: 켜기 전에 손으로 7번 칸에 맞춘다 / 버튼: 코드는 남겨둠, 4·5번에 달면 바로 동작)
  *  - 부저·LED 없음 (설계에서 뺌). 소리는 MP3 모듈 + 스피커가 유일한 수단.
  *  - RTC 모듈 없음! 시간은 폰(/api/time) 또는 와이파이 NTP로 받아오고 ESP32 안 시계로 유지
  *  - MAX98357A 없음! 소리는 MP3 모듈 + SD카드로 낸다
@@ -30,29 +32,29 @@
 #include <WebServer.h>
 #include <Preferences.h>
 #include <AccelStepper.h>
-#include <DFRobotDFPlayerMini.h>
 #include <ArduinoJson.h>
 #include <time.h>
 #include <sys/time.h>
 
 // ---------- 핀 ----------
-#define PIN_STEP     26   // A4988 STEP
-#define PIN_DIR      25   // A4988 DIR
-#define PIN_ENABLE   33   // A4988 ENABLE (LOW = 동작)
-// A4988 MS1/MS2/MS3은 기판에서 3.3V에 직접 묶는다 (1/16 마이크로스텝 고정).
-// A4988 RESET/SLEEP도 3.3V에 묶는다 (안 묶으면 모터가 안 돈다).
-#define PIN_HOME     23   // 마이크로스위치 (원점, 눌리면 LOW). GPIO 34는 내부 풀업이 없어서 사용 금지
-// Serial2.begin(baud, config, rxPin, txPin) — rxPin은 ESP32가 받는 핀이다.
-// MP3 모듈 TX -> ESP32 16번, MP3 모듈 RX -> ESP32 17번 (17번과 모듈 RX 사이에 1kΩ 저항).
-#define PIN_DF_RX    16   // ESP32 RX2 (MP3 모듈 TX에 연결)
-#define PIN_DF_TX    17   // ESP32 TX2 (MP3 모듈 RX에 연결)
-#define PIN_DF_BUSY  35   // MP3 모듈 BUSY (LOW = 재생 중). INPUT_PULLUP으로 읽는다
+// 2026-12-12 실제 배선 기준 (README 배선표와 같다)
+#define PIN_STEP     18   // A4988 STEP
+#define PIN_DIR      19   // A4988 DIR
+#define PIN_ENABLE   23   // A4988 EN (LOW = 동작). ESP32의 "EN" 핀은 리셋용이라 다른 핀이다
+// A4988 MS1/MS2/MS3은 비워 둔다 = 풀스텝. RST와 SLP는 서로 점퍼로 묶는다 (안 묶으면 모터가 안 돈다).
+// 나중에 MS1~3을 3.3V에 묶으면 1/16 마이크로스텝: 그때 MICROSTEP을 16으로 바꾼다.
+#define PIN_MP3_IO   21   // KE0092 11번 IO_2. 잠깐 GND로 당기면 "버튼 짧게 누름" = 다음 곡 재생.
+                          // 평소에는 INPUT으로 놓아 모듈 쪽 전압을 건드리지 않는다.
+                          // 연결 전에 IO_2 대기 전압이 약 3.3V인지 확인할 것 (5V면 직접 연결 금지)
 #define PIN_BTN_OK    4   // 택트 스위치 1: 먹었어요 확인
 #define PIN_BTN_SNOOZE 5  // 택트 스위치 2: 10분 뒤 다시 알림 (strapping pin: 부팅 중에는 누르지 말 것)
 
 // ---------- 모터 ----------
-#define STEPS_PER_REV  3200  // 200스텝 x 1/16 마이크로스텝
-#define STEPS_PER_SLOT 400   // 45도 = 3200 / 8
+#define MICROSTEP      1     // MS1~3 비움 = 풀스텝. 3.3V에 묶으면 16
+#define STEPS_PER_REV  (200 * MICROSTEP)        // 풀스텝 200스텝 = 1바퀴
+#define STEPS_PER_SLOT (STEPS_PER_REV / 8)      // 45도 = 25스텝 (1.8도 x 25)
+#define MOTOR_MAX_SPEED (50.0f * MICROSTEP)     // 스텝/초. 1/16 기준 800과 같은 실제 속도
+#define MOTOR_ACCEL     (25.0f * MICROSTEP)     // 스텝/초². 1/16 기준 400과 같은 실제 가속
 #define SLOT_COUNT     8
 #define DOSE_COUNT     6     // 약이 들어가는 칸 (1~6번)
 #define REST_SLOT      6     // 7번 칸 (index 6) = 쉬는 칸 고정
@@ -69,7 +71,6 @@
 #define MAX_EVENTS 24           // 복용 기록 로그 최대 개수
 
 AccelStepper stepper(AccelStepper::DRIVER, PIN_STEP, PIN_DIR);
-DFRobotDFPlayerMini mp3;
 WebServer server(80);
 Preferences prefs;
 
@@ -99,7 +100,7 @@ Ev events[MAX_EVENTS];
 int eventCount = 0;
 
 bool soundOn = true;
-int volumeLevel = 20;          // MP3 볼륨 0~30
+int volumeLevel = 20;          // MP3 볼륨 0~30 (IO_2 배선에서는 기기에 적용되지 않음. 저장만 한다)
 int currentSlot = -1;          // 지금 약통이 가리키는 칸 (0~7, -1 = 모름/원점 실패)
 int targetSlot = -1;           // 회전 중인 목표 칸 (-1 = 정지 상태)
 int alertSlot = -1;            // 지금 알림 중인 칸 (dose index 0~5, -1 = 없음)
@@ -109,8 +110,8 @@ bool returnToRest = false;     // 회전 중이라 쉬는 칸으로 못 갔으�
 bool pendingSound = false;     // 알림 칸으로 회전 중. 칸에 도착한 뒤 loop()에서 소리를 낸다
 unsigned long lastRemindMs = 0;
 bool homingFailed = false;
-bool mp3Checked = false;       // 소리 재생을 한 번이라도 시도했는지
-bool mp3Error = false;         // 마지막 재생 시도 실패
+bool mp3Checked = false;       // 재생 확인 가능 여부. IO_2 배선은 BUSY 선이 없어 확인할 수 없으므로 항상 false
+bool mp3Error = false;         // 재생 실패 감지 (BUSY 선이 없어 항상 false)
 bool timeValid = false;        // ESP32 시간이 맞는지 (폰/NTP로 받았는지)
 
 // ---------- 시간 ----------
@@ -376,22 +377,23 @@ int nextDoseIndex(time_t nowEpoch) {
 }
 
 // ---------- 소리 (MP3 모듈 + 스피커만. 부저 없음) ----------
+// KE0092 IO_2를 150ms 동안 GND로 당겨 "버튼 짧게 누름"을 흉내 낸다 (= 다음 곡 재생).
+// 길게(약 1초 이상) 누르면 볼륨이 바뀌므로 짧게만 누른다.
+// 재생됐는지 확인할 선(BUSY)이 없어서 "신호를 보냈다"까지만 안다. 소리는 귀로 확인해야 한다.
+// 반환값: 재생 신호를 보냈으면 true, 소리가 꺼져 있으면 false.
 bool playReminder() {
   if (!soundOn) return false;
-  mp3.volume(volumeLevel);
-  mp3.playMp3Folder(1);  // SD카드 /mp3/0001.mp3: "약 먹을 시간이에요"
-  // BUSY 핀이 600ms 안에 LOW로 떨어지면 재생 중. 안 떨어지면 실패 (파일 없음/모듈 문제).
-  // mp3.begin()은 ACK를 끄면 항상 true라서 믿지 않는다. BUSY 확인이 유일한 확인 방법.
+  pinMode(PIN_MP3_IO, OUTPUT);
+  digitalWrite(PIN_MP3_IO, LOW);
   unsigned long t0 = millis();
-  bool ok = false;
-  while (millis() - t0 < 600) {
-    stepper.run();  // 기다리는 동안에도 모터는 계속 돌린다
-    if (digitalRead(PIN_DF_BUSY) == LOW) { ok = true; break; }
+  while (millis() - t0 < 150) {
+    stepper.run();  // 누르는 동안에도 모터는 계속 돌린다
     yield();
   }
-  mp3Checked = true;
-  mp3Error = !ok;
-  return ok;
+  pinMode(PIN_MP3_IO, INPUT);  // 손을 뗀다 (모듈 쪽 풀업이 다시 올린다)
+  mp3Checked = false;  // 확인 수단이 없다
+  mp3Error = false;
+  return true;
 }
 
 // ---------- 모터 ----------
@@ -414,57 +416,16 @@ void goRest() {
   if (!rotateToSlot(REST_SLOT)) returnToRest = true;
 }
 
-void doHoming() {
-  // 원점(1번 칸) 찾기. 예전 버그는 "스위치에서 80스텝 뒤로 물러난 곳을 원점 0"으로
-  // 삼아서, 스위치 위에서 부팅할 때마다 9도씩 밀리는 것이었다. 지금은 스위치가
-  // 눌리는 지점(모서리) 자체를 원점으로 잡는다.
+// 원점 스위치가 없는 배선이다. 전원을 켜기 전에 사람이 약통을 7번(쉬는 칸)에 손으로 맞춰 두고,
+// 켜질 때 "지금 7번 칸"이라고 정한다. 모터가 스텝을 놓치면 기기는 알 수 없다 (오픈루프).
+// 칸이 어긋나 보이면 전원을 끄고 손으로 7번에 다시 맞춘 뒤 켠다.
+void assumeRestPosition() {
   digitalWrite(PIN_ENABLE, LOW);
   homingFailed = false;
-  // 1) 이미 스위치가 눌려 있으면 앞으로 천천히 돌아서 스위치에서 벗어난다.
-  if (digitalRead(PIN_HOME) == LOW) {
-    stepper.setSpeed(200);
-    unsigned long t0 = millis();
-    while (digitalRead(PIN_HOME) == LOW && millis() - t0 < 15000) {
-      stepper.runSpeed();
-      yield();
-    }
-    if (digitalRead(PIN_HOME) == LOW) homingFailed = true;
-  }
-  // 2) 뒤로 천천히 돌아서 스위치가 눌릴 때까지 (원점 근처).
-  if (!homingFailed) {
-    stepper.setSpeed(-200);
-    unsigned long t0 = millis();
-    while (digitalRead(PIN_HOME) == HIGH && millis() - t0 < 20000) {
-      stepper.runSpeed();
-      yield();
-    }
-    if (digitalRead(PIN_HOME) == HIGH) homingFailed = true;
-  }
-  // 3) 앞으로 천천히 가서 스위치가 떨어졌다가, 뒤로 천천히 가서 다시 눌리는 지점을 원점으로 잡는다.
-  if (!homingFailed) {
-    stepper.setSpeed(120);
-    unsigned long t0 = millis();
-    while (digitalRead(PIN_HOME) == LOW && millis() - t0 < 5000) {
-      stepper.runSpeed();
-      yield();
-    }
-    stepper.setSpeed(-120);
-    t0 = millis();
-    while (digitalRead(PIN_HOME) == HIGH && millis() - t0 < 5000) {
-      stepper.runSpeed();
-      yield();
-    }
-    if (digitalRead(PIN_HOME) == HIGH) homingFailed = true;
-  }
-  if (homingFailed) {
-    currentSlot = -1;  // 위치를 모른다. 화면에 경고를 보여준다.
-    Serial.println("Homing failed");
-  } else {
-    stepper.setCurrentPosition(0);
-    currentSlot = 0;  // 1번 칸
-    Serial.println("Homing ok");
-  }
+  stepper.setCurrentPosition((long)REST_SLOT * STEPS_PER_SLOT);
+  currentSlot = REST_SLOT;
   targetSlot = -1;
+  Serial.println("Position set: slot 7 (rest). Align by hand before power on.");
 }
 
 // ---------- 먹었어요 ----------
@@ -708,10 +669,10 @@ const char PAGE_HTML[] PROGMEM = R"HTML(<!DOCTYPE html>
       <b>원점을 못 찾았어요.</b><br>칸 번호가 틀어질 수 있어요. 전원을 껐다 켜보세요. 그래도 안 되면 마이크로스위치 배선을 확인해 주세요.
     </div>
     <div class="notice" id="mp3Warn" style="display:none;background:#fef2f2;border-color:#fecaca">
-      <b>소리가 안 나요.</b><br>MP3 모듈·SD카드·스피커를 확인해 주세요. SD카드 /mp3 폴더에 0001.mp3가 있어야 해요.
+      <b>소리가 안 나요.</b><br>MP3 모듈·SD카드·스피커를 확인해 주세요. SD카드에 0001.mp3가 있어야 해요.
     </div>
     <div class="notice" id="mp3Unknown" style="display:none">
-      <b>소리를 아직 확인 안 했어요.</b><br>설정 탭에서 "소리 테스트"를 눌러 확인해 주세요.
+      <b>소리는 귀로 확인해야 해요.</b><br>이 약통은 재생 확인 선이 없어요. 설정 탭에서 "소리 테스트"를 눌러 직접 들어 주세요.
     </div>
     <div class="alert" id="alertBox" style="display:none">
       <h2 id="alertTitle">3번 칸 약 먹을 시간이에요</h2>
@@ -821,10 +782,10 @@ const char PAGE_HTML[] PROGMEM = R"HTML(<!DOCTYPE html>
   <section class="tab" id="tab-settings">
     <div class="card">
       <h2>소리</h2>
-      <p class="hint">소리는 스피커로 나요. (MP3 모듈 + 스피커)</p>
+      <p class="hint">소리는 스피커로 나요. (MP3 모듈 + 스피커) 소리 크기는 MP3 모듈에서 정해져서 여기서 바꿀 수 없어요.</p>
       <div class="switch"><span>소리 켜기</span><input type="checkbox" id="soundOn" checked></div>
-      <label class="f">소리 크기 <span id="volVal">20</span> / 30</label>
-      <input type="range" id="vol" min="0" max="30" value="20">
+      <label class="f" style="display:none">소리 크기 <span id="volVal">20</span> / 30</label>
+      <input type="range" id="vol" min="0" max="30" value="20" style="display:none">
       <button class="btn" id="btnSaveSound">소리 저장</button>
       <button class="btn gray" id="btnTestSound">소리 테스트</button>
     </div>
@@ -1596,8 +1557,8 @@ void handleSound() {
 void handleTestSound() {
   bool ok = playReminder();
   server.send(200, "text/plain",
-              ok ? "소리가 났어요"
-                 : "소리가 안 나요. SD카드와 스피커를 확인해 주세요.");
+              ok ? "재생 신호를 보냈어요. 소리가 났는지 직접 들어 주세요."
+                 : "소리가 꺼져 있어요. 소리 켜기를 먼저 켜 주세요.");
 }
 
 void handleSync() {
@@ -1698,23 +1659,16 @@ void setup() {
 
   pinMode(PIN_ENABLE, OUTPUT);
   digitalWrite(PIN_ENABLE, LOW);  // 드라이버 켜두기 (홀딩 토크 유지 — 끄면 약통이 손에 밀려 돌아간다)
-  pinMode(PIN_HOME, INPUT_PULLUP);
-  pinMode(PIN_DF_BUSY, INPUT_PULLUP);
+  pinMode(PIN_MP3_IO, INPUT);  // 평소엔 손 뗀 상태
   pinMode(PIN_BTN_OK, INPUT_PULLUP);
   pinMode(PIN_BTN_SNOOZE, INPUT_PULLUP);
 
-  stepper.setMaxSpeed(800);
-  stepper.setAcceleration(400);
+  stepper.setMaxSpeed(MOTOR_MAX_SPEED);
+  stepper.setAcceleration(MOTOR_ACCEL);
   stepper.setCurrentPosition(0);
 
-  // MP3 모듈
-  // begin() 반환값은 믿지 않는다. ACK를 끄면 라이브러리 구조상 항상 true다.
-  // 진짜 확인은 playReminder()에서 BUSY 핀으로 한다.
-  Serial2.begin(9600, SERIAL_8N1, PIN_DF_RX, PIN_DF_TX);
-  mp3.begin(Serial2, false, false);
-
+  // MP3 모듈은 IO_2 버튼 방식이라 초기화할 것이 없다 (시리얼 통신 안 씀)
   loadSettings();
-  mp3.volume(volumeLevel);
 
   // 와이파이: AP는 항상 켠다. 저장된 집 와이파이가 있으면 5초까지만 붙어본다.
   // 안 되면 STA를 끊어서 AP가 흔들리지 않게 한다. 전시장 기본은 AP만.
@@ -1762,10 +1716,8 @@ void setup() {
   server.begin();
   Serial.println("Web server started");
 
-  // 원점 찾기 (실패하면 currentSlot = -1, 화면에 경고 표시)
-  doHoming();
-  // 부팅 후에는 쉬는 칸(7번)에 머문다
-  if (!homingFailed) goRest();
+  // 원점 스위치 없음: 손으로 7번(쉬는 칸)에 맞춰 놓고 켰다고 가정한다
+  assumeRestPosition();
   // ENABLE은 계속 LOW로 둔다 (홀딩 토크 유지). 발열은 A4988 Vref를 낮춰서 잡는다.
   Serial.println("Ready");
 }
