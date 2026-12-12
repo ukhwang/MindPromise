@@ -106,6 +106,7 @@ int alertSlot = -1;            // 지금 알림 중인 칸 (dose index 0~5, -1 =
 bool demoAlert = false;        // 시연 알림이면 checkAlerts가 끄지 않는다
 bool alertSnoozed = false;     // 10분 뒤 다시 알림 (그동안 화면 알림 숨김)
 bool returnToRest = false;     // 회전 중이라 쉬는 칸으로 못 갔으면, 끝나고 다시 시도
+bool pendingSound = false;     // 알림 칸으로 회전 중. 칸에 도착한 뒤 loop()에서 소리를 낸다
 unsigned long lastRemindMs = 0;
 bool homingFailed = false;
 bool mp3Checked = false;       // 소리 재생을 한 번이라도 시도했는지
@@ -475,7 +476,7 @@ void markTaken(int slot) {
     doses[slot].takenAt = now;
     logEvent(doses[slot].date, slot + 1, now, 'T');
   }
-  if (alertSlot == slot) { alertSlot = -1; demoAlert = false; alertSnoozed = false; }
+  if (alertSlot == slot) { alertSlot = -1; demoAlert = false; alertSnoozed = false; pendingSound = false; }
   saveSettings();
   goRest();  // 먹고 나면 쉬는 칸으로 돌아간다
 }
@@ -495,6 +496,7 @@ void checkAlerts() {
         logEvent(doses[alertSlot].date, alertSlot + 1, doses[alertSlot].minutes, 'M');
         saveSettings();
         alertSlot = -1;
+        pendingSound = false;
         goRest();
         return;
       }
@@ -514,11 +516,13 @@ void checkAlerts() {
     time_t ep = doseEpoch(i);
     if (ep <= 0) continue;
     if (nowEp >= ep && nowEp < ep + (long)ALERT_WINDOW_MIN * 60) {
+      // 모터가 아직 돌고 있으면 5초 뒤 다음 확인으로 미룬다. 알림 창(60분) 안이라 놓침 처리는 안 된다.
+      if (stepper.isRunning()) break;
       alertSlot = i;
       demoAlert = false;
       alertSnoozed = false;
       rotateToSlot(i);
-      playReminder();
+      pendingSound = true;  // 칸에 도착한 뒤 loop()에서 소리를 낸다
       lastRemindMs = millis();
       return;
     }
@@ -1142,9 +1146,10 @@ document.getElementById("btnSaveMed").addEventListener("click", function () {
 
 // ---------- 상태 탭 동작 ----------
 document.getElementById("btnDemo").addEventListener("click", function () {
-  post("/api/demo", "").then(function () {
+  post("/api/demo", "").then(function (r) { return r.text(); }).then(function (t) {
     refreshStatus();
-    toast("다음 칸으로 돌리고 소리를 내요");
+    if (t === "busy") toast("모터가 움직이는 중이에요. 잠시 뒤 다시 눌러 주세요");
+    else toast("다음 칸으로 돌린 뒤 소리를 내요");
   });
 });
 document.getElementById("btnTakenAlert").addEventListener("click", function () {
@@ -1296,9 +1301,13 @@ function askGemini(q) {
     "4. 짧고 쉬운 한국어로 답한다.\n" +
     "5. 답 끝에 기준 시각을 말한다.\n\n[복용 기록 DB]\n" + dbContextText();
   const contents = chatHistory.slice(-6).concat([{ role: "user", parts: [{ text: q }] }]);
+  // 8초 안에 답이 없으면 끊고 규칙 기반 답변으로 넘어간다 (폰이 데이터로 못 넘어가 멈추는 경우 대비)
+  const ctrl = new AbortController();
+  const timer = setTimeout(function () { ctrl.abort(); }, 8000);
   return fetch("https://generativelanguage.googleapis.com/v1beta/models/" +
       encodeURIComponent(model) + ":generateContent", {
     method: "POST",
+    signal: ctrl.signal,
     headers: { "Content-Type": "application/json", "x-goog-api-key": key },
     body: JSON.stringify({
       systemInstruction: { parts: [{ text: sys }] },
@@ -1306,6 +1315,7 @@ function askGemini(q) {
       generationConfig: { temperature: 0.2, maxOutputTokens: 500 }
     })
   }).then(function (r) {
+    clearTimeout(timer);
     if (!r.ok) throw new Error("gemini " + r.status);
     return r.json();
   }).then(function (d) {
@@ -1316,6 +1326,13 @@ function askGemini(q) {
     return text;
   });
 }
+// 채팅 직전에 약통에서 최신 기록만 다시 받는다. 5초 자동 갱신은 입력창에 커서가 있으면 건너뛰기 때문에,
+// 질문을 쓰는 동안(또는 물리 버튼으로 먹은 직후)에는 DB가 낡을 수 있다. 1.5초 안에 못 받으면 있던 걸로 답한다.
+function reloadDB() {
+  const load = fetch("/api/status").then(function (r) { return r.json(); }).then(function (d) { DB = d; });
+  const limit = new Promise(function (resolve) { setTimeout(resolve, 1500); });
+  return Promise.race([load, limit]).catch(function () {});
+}
 function ask(q) {
   if (!q.trim()) return;
   addMsg("me", q);
@@ -1325,19 +1342,21 @@ function ask(q) {
     setTimeout(function () { addMsg("ai", replyFor(q)); }, 300);
     return;
   }
-  const key = localStorage.getItem("geminiKey") || "";
-  if (!key) {
-    setTimeout(function () { addMsg("ai", replyFor(q)); }, 300);
-    return;
-  }
-  const pending = addMsg("ai", "기록 확인 중이에요...");
-  askGemini(q).then(function (text) {
-    pending.firstChild.textContent = text;
-    chatHistory.push({ role: "user", parts: [{ text: q }] });
-    chatHistory.push({ role: "model", parts: [{ text: text }] });
-  }).catch(function () {
-    pending.firstChild.textContent = replyFor(q) +
-      " (AI 연결이 안 돼서 기록으로만 답했어요. 폰 인터넷과 설정의 API 키를 확인해 주세요.)";
+  reloadDB().then(function () {
+    const key = localStorage.getItem("geminiKey") || "";
+    if (!key) {
+      setTimeout(function () { addMsg("ai", replyFor(q)); }, 300);
+      return;
+    }
+    const pending = addMsg("ai", "기록 확인 중이에요...");
+    askGemini(q).then(function (text) {
+      pending.firstChild.textContent = text;
+      chatHistory.push({ role: "user", parts: [{ text: q }] });
+      chatHistory.push({ role: "model", parts: [{ text: text }] });
+    }).catch(function () {
+      pending.firstChild.textContent = replyFor(q) +
+        " (AI 연결이 안 돼서 기록으로만 답했어요. 폰 인터넷과 설정의 API 키를 확인해 주세요.)";
+    });
   });
 }
 // 설정 탭 AI 키: 폰 localStorage에만 저장한다 (ESP32로 보내지 않음)
@@ -1652,6 +1671,11 @@ void handleDemo() {
     server.send(200, "text/plain", "already alerting");
     return;
   }
+  if (stepper.isRunning()) {
+    // 모터가 도는 중에 시연을 시작하면 회전 명령이 무시돼 소리만 나므로, 끝난 뒤 다시 누르게 한다
+    server.send(200, "text/plain", "busy");
+    return;
+  }
   time_t nowEp = timeOK() ? time(nullptr) : 0;
   int next = nextDoseIndex(nowEp);
   int slot = next >= 0 ? next : 0;  // 등록된 약이 없으면 1번 칸으로
@@ -1660,7 +1684,7 @@ void handleDemo() {
   demoAlert = true;  // checkAlerts가 이 알림을 끄지 않는다
   alertSnoozed = false;
   lastRemindMs = millis();
-  playReminder();
+  pendingSound = true;  // 칸에 도착한 뒤 loop()에서 소리를 낸다
   server.send(200, "text/plain", "ok");
 }
 
@@ -1755,6 +1779,14 @@ void loop() {
   if (!stepper.isRunning() && targetSlot >= 0) {
     currentSlot = targetSlot;
     targetSlot = -1;
+    // 알림 칸에 도착했으면 이제 소리를 낸다 (모터가 완전히 선 뒤에 소리: 전원 부담 분산)
+    if (pendingSound) {
+      pendingSound = false;
+      if (alertSlot >= 0 && currentSlot == alertSlot) {
+        playReminder();
+        lastRemindMs = millis();
+      }
+    }
     // 회전 중이라 쉬는 칸으로 못 갔으면 지금 간다
     if (returnToRest) {
       returnToRest = false;
