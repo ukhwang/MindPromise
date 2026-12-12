@@ -108,7 +108,14 @@ bool demoAlert = false;        // 시연 알림이면 checkAlerts가 끄지 않�
 bool alertSnoozed = false;     // 10분 뒤 다시 알림 (그동안 화면 알림 숨김)
 bool returnToRest = false;     // 회전 중이라 쉬는 칸으로 못 갔으면, 끝나고 다시 시도
 bool pendingSound = false;     // 알림 칸으로 회전 중. 칸에 도착한 뒤 loop()에서 소리를 낸다
-bool expMoving = false;        // 실험 탭에서 돌리는 중 (끝나면 걸음 위치로 지금 칸을 다시 계산)
+// 한 칸씩 끊어 돌리기 (2026-12-12): 여러 칸을 갈 때도 "한 칸 이동 → 잠깐 멈춤 → 한 칸 이동"
+int stepsRev = 29;             // 한 바퀴 걸음 수 (실험 탭에서 보정하고 기기에 저장)
+int slotsToGo = 0;             // 앞으로 더 가야 할 칸 수 (지금 도는 한 칸은 빼고)
+int moveFromSlot = 0;          // 지금 도는 한 칸이 출발한 칸 (0~7). 칸별 걸음 나누기 계산용
+bool slotMoving = false;       // 한 칸 이동 중
+bool trackSlot = true;         // 한 칸 이동이 끝날 때 currentSlot을 갱신할지 (위치를 모르면 false)
+unsigned long slotMoveEndMs = 0;
+#define SLOT_PAUSE_MS 300      // 칸과 칸 사이에 쉬는 시간
 unsigned long lastRemindMs = 0;
 bool homingFailed = false;
 bool mp3Checked = false;       // 재생 확인 가능 여부. IO_2 배선은 BUSY 선이 없어 확인할 수 없으므로 항상 false
@@ -292,6 +299,7 @@ void saveSettings() {
   }
   prefs.putBool("soundOn", soundOn);
   prefs.putInt("volume", volumeLevel);
+  prefs.putInt("stepsRev", stepsRev);
   prefs.putString("events", encodeEvents());
   prefs.end();
 }
@@ -314,6 +322,8 @@ void loadSettings() {
   }
   soundOn = prefs.getBool("soundOn", true);
   volumeLevel = prefs.getInt("volume", 20);
+  stepsRev = prefs.getInt("stepsRev", 29);
+  if (stepsRev < 8 || stepsRev > 2000) stepsRev = 29;
   decodeEvents(prefs.getString("events", ""));
   prefs.end();
 }
@@ -398,17 +408,42 @@ bool playReminder() {
 }
 
 // ---------- 모터 ----------
+// 칸 fromSlot에서 다음 칸으로 갈 때의 걸음 수.
+// 한 바퀴(stepsRev)를 8칸에 고르게 나눠서, 8칸을 다 돌면 정확히 stepsRev 걸음이 되게 한다.
+// 예: stepsRev 51 → 6,7,6,7,6,6,7,6 (합 51). 칸이 쌓여도 위치가 밀리지 않는다.
+long slotSteps(int fromSlot) {
+  long a = lround((double)fromSlot * stepsRev / SLOT_COUNT);
+  long b = lround((double)(fromSlot + 1) * stepsRev / SLOT_COUNT);
+  return b - a;
+}
+
+// 모터가 도는 중이거나, 한 칸씩 가는 중간(쉬는 시간 포함)이면 true
+bool motorBusy() {
+  return stepper.isRunning() || slotMoving || slotsToGo > 0;
+}
+
+// 한 칸 이동 시작 (moveFromSlot → 다음 칸). 끝나면 loop()가 다음 한 칸을 이어서 시작한다.
+void startOneSlot() {
+  digitalWrite(PIN_ENABLE, LOW);  // 드라이버 켜기
+  stepper.move(slotSteps(moveFromSlot));
+  slotMoving = true;
+  slotsToGo--;
+}
+
+// 목표 칸까지 앞으로만, 한 칸씩 끊어서 간다.
 bool rotateToSlot(int slot) {
   if (slot < 0 || slot >= SLOT_COUNT) return false;
-  if (stepper.isRunning()) return false;  // 회전 중에는 새 명령 무시
-  int target = slot * STEPS_PER_SLOT;
-  long cur = stepper.currentPosition() % STEPS_PER_REV;
-  if (cur < 0) cur += STEPS_PER_REV;
-  long diff = target - cur;
-  if (diff < 0) diff += STEPS_PER_REV;  // 앞으로만 돈다
-  digitalWrite(PIN_ENABLE, LOW);        // 드라이버 켜기
-  stepper.move(diff);
-  targetSlot = slot;  // currentSlot은 회전이 끝난 뒤 loop()에서 갱신
+  if (motorBusy()) return false;  // 회전 중에는 새 명령 무시
+  if (currentSlot < 0) {          // 실험으로 위치를 모르게 됐으면 칸 이동을 하지 않는다
+    Serial.println("rotate refused: slot unknown (align to 7 and press set-rest)");
+    return false;
+  }
+  int k = (slot - currentSlot + SLOT_COUNT) % SLOT_COUNT;  // 앞으로 몇 칸
+  moveFromSlot = currentSlot;
+  trackSlot = true;
+  slotsToGo = k;
+  targetSlot = slot;  // 다 도착하면 loop()에서 도착 처리 (같은 칸이면 바로 도착)
+  if (k > 0) startOneSlot();
   return true;
 }
 
@@ -421,7 +456,7 @@ void goRest() {
 // 켜질 때 "지금 7번 칸"이라고 정한다. 모터가 스텝을 놓치면 기기는 알 수 없다 (오픈루프).
 // 칸이 어긋나 보이면 전원을 끄고 손으로 7번에 다시 맞춘 뒤 켠다.
 void assumeRestPosition() {
-  digitalWrite(PIN_ENABLE, LOW);
+  digitalWrite(PIN_ENABLE, HIGH);  // 쉬는 동안은 드라이버 끔 (돌릴 때만 켠다)
   homingFailed = false;
   stepper.setCurrentPosition((long)REST_SLOT * STEPS_PER_SLOT);
   currentSlot = REST_SLOT;
@@ -479,7 +514,7 @@ void checkAlerts() {
     if (ep <= 0) continue;
     if (nowEp >= ep && nowEp < ep + (long)ALERT_WINDOW_MIN * 60) {
       // 모터가 아직 돌고 있으면 5초 뒤 다음 확인으로 미룬다. 알림 창(60분) 안이라 놓침 처리는 안 된다.
-      if (stepper.isRunning()) break;
+      if (motorBusy()) break;
       alertSlot = i;
       demoAlert = false;
       alertSnoozed = false;
@@ -635,6 +670,7 @@ const char PAGE_HTML[] PROGMEM = R"HTML(<!DOCTYPE html>
   .chatbar { display: flex; gap: 8px; margin-top: 14px; }
   .chatbar input { flex: 1; margin: 0; }
   .chatbar button { width: 64px; min-height: 56px; margin-top: 0; padding: 0; }
+  .toast.long { white-space: normal; width: calc(100vw - 32px); border-radius: 18px; text-align: center; }
   .toast {
     position: fixed; left: 50%; bottom: 92px; transform: translateX(-50%);
     background: #111827; color: #fff; padding: 12px 20px; border-radius: 999px;
@@ -842,6 +878,8 @@ const char PAGE_HTML[] PROGMEM = R"HTML(<!DOCTYPE html>
       <div class="kv"><span>남은 걸음</span><b id="expToGo">-</b></div>
       <div class="kv"><span>돌고 있나요</span><b id="expRun">-</b></div>
       <div class="kv"><span>지금 칸</span><b id="expSlot">-</b></div>
+      <div class="kv"><span>남은 칸</span><b id="expLeft">-</b></div>
+      <div class="kv"><span>한 바퀴 걸음 수</span><b id="expRev">-</b></div>
       <div class="kv"><span>켜진 뒤 시간</span><b id="expUp">-</b></div>
     </div>
 
@@ -856,8 +894,32 @@ const char PAGE_HTML[] PROGMEM = R"HTML(<!DOCTYPE html>
     </div>
 
     <div class="card">
+      <h2>한 칸 보정</h2>
+      <p class="hint">① 손으로 약통을 7번 칸에 맞추고 "지금 7번 칸에 맞췄어요"를 눌러요. ② "한 칸씩 8번"을 눌러 한 바퀴 돌려 봐요. ③ 처음 자리에 딱 돌아오면 그 숫자가 맞아요. 모자라면 숫자를 올리고, 넘치면 내린 뒤 저장해요.</p>
+      <label class="f">한 바퀴 걸음 수</label>
+      <div class="row">
+        <input type="number" id="expRevIn" value="29" min="8" max="2000" step="1" style="flex:1">
+        <button class="btn small" id="btnExpRevSave" type="button">저장</button>
+      </div>
+      <button class="btn gray" id="btnExpSetRest" type="button">지금 7번 칸에 맞췄어요</button>
+      <div class="row">
+        <button class="btn" id="btnExpOne" type="button">한 칸만</button>
+        <button class="btn" id="btnExpEight" type="button">한 칸씩 8번</button>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>N걸음 돌리기</h2>
+      <p class="hint">-2000 ~ 2000걸음. 걸음 하나에 얼마나 도는지 볼 때 써요.</p>
+      <div class="row">
+        <input type="number" id="expSteps" value="6" min="-2000" max="2000" step="1" style="flex:1">
+        <button class="btn small" id="btnExpSteps" type="button">돌리기</button>
+      </div>
+    </div>
+
+    <div class="card">
       <h2>몇 도 돌리기</h2>
-      <p class="hint">-720 ~ 720도. 지금은 풀스텝이라 1.8도 단위로 돌아요 (한 칸 = 45도).</p>
+      <p class="hint">-720 ~ 720도. 위의 "한 바퀴 걸음 수"로 걸음을 계산해요 (한 칸 = 45도).</p>
       <div class="row">
         <input type="number" id="expDeg" value="45" min="-720" max="720" step="1" style="flex:1">
         <button class="btn small" id="btnExpDeg" type="button">돌리기</button>
@@ -1419,12 +1481,17 @@ function expRefresh() {
     document.getElementById("expPos").textContent = d.pos + " 걸음";
     document.getElementById("expToGo").textContent = d.running ? (Math.abs(d.toGo) > 100000 ? "계속" : d.toGo + " 걸음") : "0 걸음";
     document.getElementById("expRun").textContent = d.running ? "돌고 있어요" : "멈춤";
-    document.getElementById("expSlot").textContent = d.slot > 0 ? d.slot + "번 칸" : "모름 (칸 사이)";
+    document.getElementById("expSlot").textContent = d.slot > 0 ? d.slot + "번 칸" : "모름 (7번에 맞추고 버튼을 눌러 주세요)";
+    document.getElementById("expLeft").textContent = d.slotsLeft + "칸";
+    document.getElementById("expRev").textContent = d.stepsRev + " 걸음";
+    if (!expRevLoaded) { document.getElementById("expRevIn").value = d.stepsRev; expRevLoaded = true; }
     document.getElementById("expUp").textContent = d.uptime + "초";
   }).catch(function () {});
 }
+let expRevLoaded = false;
 function expSend(path, body) {
   post(path, body).then(function (r) { return r.text(); }).then(function (t) {
+    document.getElementById("toast").classList.toggle("long", t.length > 16);
     toast(t);
     expRefresh();
   }).catch(function () { toast("약통과 연결이 안 돼요"); });
@@ -1439,6 +1506,15 @@ document.querySelectorAll(".expPreset").forEach(function (b) {
   b.addEventListener("click", function () { expSend("/api/exp/deg", "deg=" + b.dataset.deg); });
 });
 document.getElementById("btnExpSound").addEventListener("click", function () { expSend("/api/exp/sound", ""); });
+document.getElementById("btnExpRevSave").addEventListener("click", function () {
+  expSend("/api/exp/rev", "rev=" + encodeURIComponent(document.getElementById("expRevIn").value));
+});
+document.getElementById("btnExpSetRest").addEventListener("click", function () { expSend("/api/exp/setrest", ""); });
+document.getElementById("btnExpOne").addEventListener("click", function () { expSend("/api/exp/slots", "n=1"); });
+document.getElementById("btnExpEight").addEventListener("click", function () { expSend("/api/exp/slots", "n=8"); });
+document.getElementById("btnExpSteps").addEventListener("click", function () {
+  expSend("/api/exp/steps", "n=" + encodeURIComponent(document.getElementById("expSteps").value));
+});
 setInterval(function () {
   if (document.getElementById("tab-exp").classList.contains("on")) expRefresh();
 }, 1000);
@@ -1614,52 +1690,103 @@ void handleRotate() {
 }
 
 // ---------- 실험 탭 (모터·소리 시험용) ----------
-// 걸음 위치가 칸 경계에 딱 맞으면 그 칸(0~7), 아니면 -1(칸 사이)
-int slotFromPosition() {
-  long cur = stepper.currentPosition() % STEPS_PER_REV;
-  if (cur < 0) cur += STEPS_PER_REV;
-  if (cur % STEPS_PER_SLOT != 0) return -1;
-  return (int)(cur / STEPS_PER_SLOT);
+// 걸음을 직접 보내는 실험(계속 돌리기, 몇 도, N걸음)을 하면 칸 위치를 모르게 된다 (currentSlot = -1).
+// 손으로 7번 칸에 맞춘 뒤 "지금 7번 칸에 맞췄어요"를 누르면 다시 칸 위치를 안다.
+void expClearQueue() {
+  slotsToGo = 0;
+  slotMoving = false;
+  targetSlot = -1;
+  returnToRest = false;
+}
+
+// 걸음을 직접 보낸다 (칸 계산 없음). 칸 위치는 모름으로 바뀐다.
+void expMoveRaw(long steps) {
+  expClearQueue();
+  currentSlot = -1;
+  digitalWrite(PIN_ENABLE, LOW);
+  stepper.move(steps);
 }
 
 // 계속 돌리기: dir=1 앞으로, dir=-1 뒤로. "멈추기"를 누를 때까지 돈다.
 void handleExpRun() {
   int dir = server.arg("dir").toInt() < 0 ? -1 : 1;
-  digitalWrite(PIN_ENABLE, LOW);
-  targetSlot = -1;
-  currentSlot = -1;
-  expMoving = true;
-  stepper.move(dir * 1000000L);
+  expMoveRaw(dir * 1000000L);
   Serial.printf("[EXP] run dir=%d pos=%ld\n", dir, stepper.currentPosition());
   server.send(200, "text/plain", dir > 0 ? "앞으로 계속 돌려요" : "뒤로 계속 돌려요");
 }
 
-// 멈추기: 남은 걸음을 바로 지운다 (감속 없이 즉시 정지)
+// 멈추기: 남은 걸음과 남은 칸을 바로 지운다 (감속 없이 즉시 정지). 칸 위치는 모름이 된다.
 void handleExpStop() {
   stepper.setCurrentPosition(stepper.currentPosition());
-  targetSlot = -1;
-  returnToRest = false;
-  expMoving = false;
-  currentSlot = slotFromPosition();
+  expClearQueue();
+  currentSlot = -1;
   Serial.printf("[EXP] stop pos=%ld\n", stepper.currentPosition());
-  server.send(200, "text/plain", "멈췄어요");
+  server.send(200, "text/plain", "멈췄어요. 손으로 7번 칸에 맞추고 '지금 7번 칸에 맞췄어요'를 눌러 주세요");
 }
 
-// 몇 도 돌리기: deg는 -720 ~ 720. 풀스텝이면 1.8도 단위로 반올림된다.
+// 몇 도 돌리기: deg는 -720 ~ 720. "한 바퀴 걸음 수" 기준으로 걸음을 계산한다.
 void handleExpDeg() {
-  if (stepper.isRunning()) { server.send(200, "text/plain", "모터가 도는 중이에요. 먼저 멈춰 주세요"); return; }
+  if (motorBusy()) { server.send(200, "text/plain", "모터가 도는 중이에요. 먼저 멈춰 주세요"); return; }
   int deg = server.arg("deg").toInt();
   if (deg < -720 || deg > 720) { server.send(400, "text/plain", "-720 ~ 720도만 돼요"); return; }
-  long steps = lround((double)deg * STEPS_PER_REV / 360.0);
+  long steps = lround((double)deg * stepsRev / 360.0);
   if (steps == 0) { server.send(200, "text/plain", "0걸음이라 안 돌아요"); return; }
-  digitalWrite(PIN_ENABLE, LOW);
-  targetSlot = -1;
-  currentSlot = -1;
-  expMoving = true;
-  stepper.move(steps);
+  expMoveRaw(steps);
   Serial.printf("[EXP] deg=%d steps=%ld pos=%ld\n", deg, steps, stepper.currentPosition());
-  String msg = String(steps * 360.0 / STEPS_PER_REV, 1) + "도(" + String(steps) + "걸음) 돌려요";
+  String msg = String(deg) + "도 = " + String(steps) + "걸음 돌려요 (한 바퀴 " + String(stepsRev) + "걸음 기준)";
   server.send(200, "text/plain", msg);
+}
+
+// N걸음 돌리기: n은 -2000 ~ 2000
+void handleExpSteps() {
+  if (motorBusy()) { server.send(200, "text/plain", "모터가 도는 중이에요. 먼저 멈춰 주세요"); return; }
+  long n = server.arg("n").toInt();
+  if (n < -2000 || n > 2000) { server.send(400, "text/plain", "-2000 ~ 2000걸음만 돼요"); return; }
+  if (n == 0) { server.send(200, "text/plain", "0걸음이라 안 돌아요"); return; }
+  expMoveRaw(n);
+  Serial.printf("[EXP] steps=%ld pos=%ld\n", n, stepper.currentPosition());
+  server.send(200, "text/plain", String(n) + "걸음 돌려요");
+}
+
+// 한 칸씩 n번 돌리기 (n = 1~8). 보정할 때 8번 = 한 바퀴.
+// 칸 위치를 알면 칸 번호도 같이 올라가고, 모르면 1번 칸에서 출발한 셈 치고 걸음만 나눠 간다.
+void handleExpSlots() {
+  if (motorBusy()) { server.send(200, "text/plain", "모터가 도는 중이에요. 먼저 멈춰 주세요"); return; }
+  int n = server.arg("n").toInt();
+  if (n < 1 || n > SLOT_COUNT) { server.send(400, "text/plain", "1 ~ 8칸만 돼요"); return; }
+  expClearQueue();
+  trackSlot = currentSlot >= 0;
+  moveFromSlot = trackSlot ? currentSlot : 0;
+  targetSlot = trackSlot ? (currentSlot + n) % SLOT_COUNT : -1;
+  slotsToGo = n;
+  startOneSlot();
+  Serial.printf("[EXP] slots=%d stepsRev=%d from=%d\n", n, stepsRev, moveFromSlot + 1);
+  server.send(200, "text/plain", "한 칸씩 " + String(n) + "번 돌려요 (한 바퀴 " + String(stepsRev) + "걸음 기준)");
+}
+
+// 한 바퀴 걸음 수 저장 (8 ~ 2000). 기기에 저장돼서 다시 켜도 유지된다.
+void handleExpRev() {
+  if (motorBusy()) { server.send(200, "text/plain", "모터가 도는 중이에요. 먼저 멈춰 주세요"); return; }
+  int r = server.arg("rev").toInt();
+  if (r < 8 || r > 2000) { server.send(400, "text/plain", "8 ~ 2000 사이로 넣어 주세요"); return; }
+  stepsRev = r;
+  saveSettings();
+  String parts;
+  for (int i = 0; i < SLOT_COUNT; i++) {
+    if (i) parts += ",";
+    parts += String(slotSteps(i));
+  }
+  Serial.printf("[EXP] stepsRev=%d (%s)\n", stepsRev, parts.c_str());
+  server.send(200, "text/plain", "저장했어요: 한 바퀴 " + String(stepsRev) + "걸음 (칸별 " + parts + ")");
+}
+
+// 손으로 7번 칸에 맞춘 뒤 누른다: 지금 위치를 7번 칸으로 정한다
+void handleExpSetRest() {
+  if (motorBusy()) { server.send(200, "text/plain", "모터가 도는 중이에요. 먼저 멈춰 주세요"); return; }
+  expClearQueue();
+  currentSlot = REST_SLOT;
+  Serial.println("[EXP] set rest: slot 7");
+  server.send(200, "text/plain", "지금 위치를 7번 칸으로 정했어요");
 }
 
 // 음성 내기: 설정의 "소리 켜기"와 상관없이 IO_2 신호를 한 번 보낸다
@@ -1678,10 +1805,11 @@ void handleExpStatus() {
   doc["pos"] = stepper.currentPosition();
   doc["target"] = stepper.targetPosition();
   doc["toGo"] = stepper.distanceToGo();
-  doc["running"] = stepper.isRunning();
+  doc["running"] = motorBusy();
   doc["speed"] = stepper.speed();
-  doc["slot"] = currentSlot + 1;  // 0 = 모름/칸 사이
-  doc["stepsPerRev"] = STEPS_PER_REV;
+  doc["slot"] = currentSlot + 1;  // 0 = 모름
+  doc["stepsRev"] = stepsRev;
+  doc["slotsLeft"] = slotsToGo + (slotMoving ? 1 : 0);
   doc["uptime"] = millis() / 1000;
   String out;
   serializeJson(doc, out);
@@ -1783,7 +1911,7 @@ void handleDemo() {
     server.send(200, "text/plain", "already alerting");
     return;
   }
-  if (stepper.isRunning()) {
+  if (motorBusy()) {
     // 모터가 도는 중에 시연을 시작하면 회전 명령이 무시돼 소리만 나므로, 끝난 뒤 다시 누르게 한다
     server.send(200, "text/plain", "busy");
     return;
@@ -1809,7 +1937,9 @@ void setup() {
   configTime(KST_OFFSET, 0, "pool.ntp.org", "time.google.com");
 
   pinMode(PIN_ENABLE, OUTPUT);
-  digitalWrite(PIN_ENABLE, LOW);  // 드라이버 켜두기 (홀딩 토크 유지 — 끄면 약통이 손에 밀려 돌아간다)
+  // 2026-12-12 변경: 쉬는 동안에는 드라이버를 끈다 (EN HIGH). 켜 두면 STEP/DIR 선 잡음으로
+  // 모터가 혼자 도는 현상이 있었다. 돌릴 때만 LOW로 켠다. 대신 멈춰 있을 때 손으로 밀면 돌아간다.
+  digitalWrite(PIN_ENABLE, HIGH);
   pinMode(PIN_MP3_IO, INPUT);  // 평소엔 손 뗀 상태
   pinMode(PIN_BTN_OK, INPUT_PULLUP);
   pinMode(PIN_BTN_SNOOZE, INPUT_PULLUP);
@@ -1868,13 +1998,17 @@ void setup() {
   server.on("/api/exp/stop", HTTP_POST, handleExpStop);
   server.on("/api/exp/deg", HTTP_POST, handleExpDeg);
   server.on("/api/exp/sound", HTTP_POST, handleExpSound);
+  server.on("/api/exp/steps", HTTP_POST, handleExpSteps);
+  server.on("/api/exp/slots", HTTP_POST, handleExpSlots);
+  server.on("/api/exp/rev", HTTP_POST, handleExpRev);
+  server.on("/api/exp/setrest", HTTP_POST, handleExpSetRest);
   server.on("/api/exp/status", handleExpStatus);
   server.begin();
   Serial.println("Web server started");
 
   // 원점 스위치 없음: 손으로 7번(쉬는 칸)에 맞춰 놓고 켰다고 가정한다
   assumeRestPosition();
-  // ENABLE은 계속 LOW로 둔다 (홀딩 토크 유지). 발열은 A4988 Vref를 낮춰서 잡는다.
+  // ENABLE은 돌릴 때만 LOW. 멈춰 있으면 loop()에서 HIGH(끔)로 돌린다.
   Serial.println("Ready");
 }
 
@@ -1883,14 +2017,23 @@ void loop() {
   server.handleClient();
   stepper.run();
 
-  // 실험 탭에서 돌린 게 끝나면 걸음 위치로 지금 칸을 다시 계산한다
-  if (expMoving && !stepper.isRunning()) {
-    expMoving = false;
-    currentSlot = slotFromPosition();
+  // 한 칸 이동이 끝났으면 칸 번호를 하나 올리고, 더 갈 칸이 있으면 잠깐 쉬었다가 다음 한 칸
+  if (slotMoving && !stepper.isRunning()) {
+    slotMoving = false;
+    moveFromSlot = (moveFromSlot + 1) % SLOT_COUNT;
+    if (trackSlot) currentSlot = moveFromSlot;
+    slotMoveEndMs = millis();
+  }
+  if (!slotMoving && slotsToGo > 0 && millis() - slotMoveEndMs >= SLOT_PAUSE_MS) {
+    startOneSlot();
   }
 
-  // 회전이 끝나면 지금 칸을 갱신한다
-  if (!stepper.isRunning() && targetSlot >= 0) {
+  // 멈춰 있으면 A4988을 끈다 (EN HIGH). 잡음이 들어와도 모터가 혼자 돌지 않게.
+  // 회전 명령은 EN을 LOW로 켠 뒤 걸음을 예약하므로, 도는 동안(칸 사이 쉬는 시간 포함)에는 켜져 있다.
+  if (!motorBusy()) digitalWrite(PIN_ENABLE, HIGH);
+
+  // 목표 칸까지 다 왔으면 도착 처리
+  if (!motorBusy() && targetSlot >= 0) {
     currentSlot = targetSlot;
     targetSlot = -1;
     // 알림 칸에 도착했으면 이제 소리를 낸다 (모터가 완전히 선 뒤에 소리: 전원 부담 분산)
