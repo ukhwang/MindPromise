@@ -8,10 +8,12 @@
  *  - 와이파이가 없어도 된다: ESP32가 자기 와이파이(MindPromise)를 켠다
  *
  * 복용 방식 (8칸 = 8회분):
- *  - 1~6번 칸에 날짜+시간을 자동 배정한다. 7번 칸은 쉬는 칸(고정), 8번은 예비.
- *  - 먹는 시간이 아니면 7번(쉬는 칸)에 머물러 있다.
- *  - "먹었어요"를 누르면 기록하고 7번으로 돌아간다.
- *  - 60분이 지나면 "놓침"으로 기록하고 7번으로 돌아간다.
+ *  - 칸 배치(회전 순서): 1번 빈칸 → 2·3·4번 약 → 5번 빈칸 → 6·7·8번 약. 빈칸 두 개가 마주 본다.
+ *  - 약 6회분을 2,3,4,6,7,8번 칸에 날짜+시간으로 자동 배정한다.
+ *  - "먹었어요"를 누르면 기록하고 그 자리에 머문다 (먹은 칸은 이제 빈 칸이라 약이 안 보인다).
+ *    그래서 다음 약은 대부분 1칸(45도)만 돌면 된다.
+ *  - 60분이 지나면 "놓침"으로 기록하고, 앞쪽의 가장 가까운 빈칸으로 돌려 약을 숨긴다.
+ *  - 놓친 약은 시간표에서 직접 그 칸으로 돌려 "늦게 먹었어요"로 기록할 수 있다 (확인 창을 거친다).
  *
  * 부품 (2026-11-09 디바이스마트 구매 목록 기준, 2026-12-12 실제 배선 기준):
  *  - ESP32 WROOM-32E 보드 (USB로 전원)
@@ -20,7 +22,7 @@
  *    → IO_2 버튼 입력으로 재생 (시리얼·BUSY 선 없음, 볼륨 조절·재생 확인 불가)
  *  - 12V 3A 아답터 → A4988 모터 전원(VMOT)에만
  *  - 원점 마이크로스위치·택트 스위치는 현재 배선에 없음
- *    (원점: 켜기 전에 손으로 7번 칸에 맞춘다 / 버튼: 코드는 남겨둠, 4·5번에 달면 바로 동작)
+ *    (원점: 켜기 전에 손으로 1번 빈칸을 수령구에 맞춘다 / 버튼: 코드는 남겨둠, 4·5번에 달면 바로 동작)
  *  - 부저·LED 없음 (설계에서 뺌). 소리는 MP3 모듈 + 스피커가 유일한 수단.
  *  - RTC 모듈 없음! 시간은 폰(/api/time) 또는 와이파이 NTP로 받아오고 ESP32 안 시계로 유지
  *  - MAX98357A 없음! 소리는 MP3 모듈 + SD카드로 낸다
@@ -56,9 +58,14 @@
 #define MOTOR_MAX_SPEED (50.0f * MICROSTEP)     // 스텝/초. 1/16 기준 800과 같은 실제 속도
 #define MOTOR_ACCEL     (25.0f * MICROSTEP)     // 스텝/초². 1/16 기준 400과 같은 실제 가속
 #define SLOT_COUNT     8
-#define DOSE_COUNT     6     // 약이 들어가는 칸 (1~6번)
-#define REST_SLOT      6     // 7번 칸 (index 6) = 쉬는 칸 고정
-#define SPARE_SLOT     7     // 8번 칸 = 예비
+#define DOSE_COUNT     6     // 약 6회분
+#define EMPTY_A        0     // 1번 칸 = 빈칸 (전원 켜기 전에 이 칸을 수령구에 맞춘다)
+#define EMPTY_B        4     // 5번 칸 = 빈칸 (1번과 마주 보는 자리)
+// 약 1~6회분이 들어가는 칸 (index). 화면 번호로는 2,3,4,6,7,8번 칸.
+const int DOSE_POS[DOSE_COUNT] = {1, 2, 3, 5, 6, 7};
+// 칸 번호는 "모터가 앞으로 돌 때 수령구에 차례로 오는 순서"다.
+// 실제로 반대 방향으로 돌면 DIR_INVERT를 true로 바꾼다 (한 줄).
+#define DIR_INVERT     false
 
 // ---------- 와이파이 ----------
 #define AP_NAME "MindPromise"
@@ -88,7 +95,10 @@ struct Dose {
   int takenAt;      // 먹은 시각 (분, -1 = 없음)
   bool missedLogged;
 };
-Dose doses[DOSE_COUNT];
+Dose doses[SLOT_COUNT];        // 칸 index로 바로 찾는다. 빈칸(0, 4)은 항상 비어 있다
+
+// 약이 들어가는 칸인가 (빈칸 1번·5번이 아니면 true)
+bool isDosePos(int p) { return p >= 0 && p < SLOT_COUNT && p != EMPTY_A && p != EMPTY_B; }
 
 struct Ev {
   String date;      // YYYY-MM-DD
@@ -106,7 +116,8 @@ int targetSlot = -1;           // 회전 중인 목표 칸 (-1 = 정지 상태)
 int alertSlot = -1;            // 지금 알림 중인 칸 (dose index 0~5, -1 = 없음)
 bool demoAlert = false;        // 시연 알림이면 checkAlerts가 끄지 않는다
 bool alertSnoozed = false;     // 10분 뒤 다시 알림 (그동안 화면 알림 숨김)
-bool returnToRest = false;     // 회전 중이라 쉬는 칸으로 못 갔으면, 끝나고 다시 시도
+bool pendingHide = false;      // 회전 중이라 빈칸으로 못 숨겼으면, 끝나고 다시 시도
+bool demoClock = false;        // 시연용 시간 조절 중. 이때는 폰이 보내는 시간으로 덮어쓰지 않는다 (재부팅하면 꺼짐)
 bool pendingSound = false;     // 알림 칸으로 회전 중. 칸에 도착한 뒤 loop()에서 소리를 낸다
 // 한 칸씩 끊어 돌리기 (2026-12-12): 여러 칸을 갈 때도 "한 칸 이동 → 잠깐 멈춤 → 한 칸 이동"
 int stepsRev = 29;             // 한 바퀴 걸음 수 (실험 탭에서 보정하고 기기에 저장)
@@ -239,7 +250,7 @@ String dateLong(const String &ymd) {
 
 // 복용 시각을 epoch(초)로. 날짜가 없으면 -1.
 time_t doseEpoch(int i) {
-  if (i < 0 || i >= DOSE_COUNT) return -1;
+  if (!isDosePos(i)) return -1;
   if (!validDateStr(doses[i].date) || doses[i].minutes < 0) return -1;
   struct tm t = {0};
   t.tm_year = doses[i].date.substring(0, 4).toInt() - 1900;
@@ -289,7 +300,7 @@ void saveSettings() {
   prefs.putString("startDate", startDate);
   prefs.putInt("time1", time1Min);
   prefs.putInt("time2", time2Min);
-  for (int i = 0; i < DOSE_COUNT; i++) {
+  for (int i = 0; i < SLOT_COUNT; i++) {
     String k = String(i);
     prefs.putString(("dDate" + k).c_str(), doses[i].date);
     prefs.putInt(("dMin" + k).c_str(), doses[i].minutes);
@@ -297,6 +308,7 @@ void saveSettings() {
     prefs.putInt(("dTakenAt" + k).c_str(), doses[i].takenAt);
     prefs.putBool(("dMissed" + k).c_str(), doses[i].missedLogged);
   }
+  prefs.putInt("layout", 2);  // 2 = 빈칸 1·5번 배치
   prefs.putBool("soundOn", soundOn);
   prefs.putInt("volume", volumeLevel);
   prefs.putInt("stepsRev", stepsRev);
@@ -312,13 +324,24 @@ void loadSettings() {
   startDate = prefs.getString("startDate", "");
   time1Min = prefs.getInt("time1", 9 * 60);
   time2Min = prefs.getInt("time2", 19 * 60);
-  for (int i = 0; i < DOSE_COUNT; i++) {
+  for (int i = 0; i < SLOT_COUNT; i++) {
     String k = String(i);
     doses[i].date = prefs.getString(("dDate" + k).c_str(), "");
     doses[i].minutes = prefs.getInt(("dMin" + k).c_str(), -1);
     doses[i].taken = prefs.getBool(("dTaken" + k).c_str(), false);
     doses[i].takenAt = prefs.getInt(("dTakenAt" + k).c_str(), -1);
     doses[i].missedLogged = prefs.getBool(("dMissed" + k).c_str(), false);
+  }
+  // 예전 배치(1~6번 약, 7·8번 쉬는 칸)로 저장된 약 등록은 칸이 안 맞으니 지운다. 다시 등록해야 한다.
+  if (prefs.getInt("layout", 1) != 2) {
+    for (int i = 0; i < SLOT_COUNT; i++) {
+      doses[i].date = ""; doses[i].minutes = -1;
+      doses[i].taken = false; doses[i].takenAt = -1; doses[i].missedLogged = false;
+    }
+    startDate = "";
+  }
+  for (int i = 0; i < SLOT_COUNT; i++) {  // 빈칸에는 약이 없다
+    if (!isDosePos(i)) { doses[i].date = ""; doses[i].minutes = -1; }
   }
   soundOn = prefs.getBool("soundOn", true);
   volumeLevel = prefs.getInt("volume", 20);
@@ -346,15 +369,20 @@ void logEvent(const String &date, int slot, int minutes, char type) {
 // ---------- 약 등록: 패턴대로 6칸에 날짜+시간 채우기 ----------
 // 1x6: 6일간 매일 time1. 2x3: 3일간 time1/time2 (아침/저녁).
 void applyCourse() {
-  for (int i = 0; i < DOSE_COUNT; i++) {
-    int day, mins;
-    if (pattern == "2x3") { day = i / 2; mins = (i % 2 == 0) ? time1Min : time2Min; }
-    else { day = i; mins = time1Min; }
-    doses[i].date = dateAdd(startDate, day);
-    doses[i].minutes = mins;
+  for (int i = 0; i < SLOT_COUNT; i++) {  // 빈칸 포함 전부 비우고
+    doses[i].date = "";
+    doses[i].minutes = -1;
     doses[i].taken = false;
     doses[i].takenAt = -1;
     doses[i].missedLogged = false;
+  }
+  for (int k = 0; k < DOSE_COUNT; k++) {  // k번째 회분 → DOSE_POS[k] 칸
+    int day, mins;
+    if (pattern == "2x3") { day = k / 2; mins = (k % 2 == 0) ? time1Min : time2Min; }
+    else { day = k; mins = time1Min; }
+    int p = DOSE_POS[k];
+    doses[p].date = dateAdd(startDate, day);
+    doses[p].minutes = mins;
   }
   alertSlot = -1;
   demoAlert = false;
@@ -364,7 +392,7 @@ void applyCourse() {
 // ---------- 칸 상태 ----------
 // taken / missed / next / planned / rest
 String slotState(int i, time_t nowEpoch, int nextIdx) {
-  if (i >= DOSE_COUNT) return "rest";
+  if (!isDosePos(i)) return "rest";
   if (doses[i].date == "" || doses[i].minutes < 0) return "planned";
   if (doses[i].taken) return "taken";
   time_t ep = doseEpoch(i);
@@ -377,7 +405,8 @@ String slotState(int i, time_t nowEpoch, int nextIdx) {
 int nextDoseIndex(time_t nowEpoch) {
   int best = -1;
   time_t bestEp = 0;
-  for (int i = 0; i < DOSE_COUNT; i++) {
+  for (int i = 0; i < SLOT_COUNT; i++) {
+    if (!isDosePos(i)) continue;
     if (doses[i].taken) continue;
     time_t ep = doseEpoch(i);
     if (ep <= 0) continue;
@@ -435,7 +464,7 @@ bool rotateToSlot(int slot) {
   if (slot < 0 || slot >= SLOT_COUNT) return false;
   if (motorBusy()) return false;  // 회전 중에는 새 명령 무시
   if (currentSlot < 0) {          // 실험으로 위치를 모르게 됐으면 칸 이동을 하지 않는다
-    Serial.println("rotate refused: slot unknown (align to 7 and press set-rest)");
+    Serial.println("rotate refused: slot unknown (align slot 1 and press set-home)");
     return false;
   }
   int k = (slot - currentSlot + SLOT_COUNT) % SLOT_COUNT;  // 앞으로 몇 칸
@@ -447,35 +476,49 @@ bool rotateToSlot(int slot) {
   return true;
 }
 
-// 쉬는 칸으로. 회전 중이면 나중에 다시 시도한다.
-void goRest() {
-  if (!rotateToSlot(REST_SLOT)) returnToRest = true;
+// 약이 안 보이는 칸인가: 빈칸, 먹은 칸, 날짜가 없는 칸
+bool isSafeStop(int p) {
+  if (!isDosePos(p)) return true;
+  return doses[p].taken || doses[p].date == "";
 }
 
-// 원점 스위치가 없는 배선이다. 전원을 켜기 전에 사람이 약통을 7번(쉬는 칸)에 손으로 맞춰 두고,
-// 켜질 때 "지금 7번 칸"이라고 정한다. 모터가 스텝을 놓치면 기기는 알 수 없다 (오픈루프).
-// 칸이 어긋나 보이면 전원을 끄고 손으로 7번에 다시 맞춘 뒤 켠다.
+// 약을 숨긴다: 지금 칸에 약이 남아 있으면 앞쪽의 가장 가까운 안전한 칸으로 간다.
+// 빈칸 두 개가 마주 보고 있어서 최대 4칸이면 닿는다. 회전 중이면 끝난 뒤 다시 시도한다.
+void goHide() {
+  if (motorBusy()) { pendingHide = true; return; }
+  if (currentSlot < 0) return;  // 위치를 모르면 돌리지 않는다 (실험 탭에서 1번 빈칸 맞춤 필요)
+  if (isSafeStop(currentSlot)) return;  // 이미 약이 안 보이는 칸
+  for (int k = 1; k < SLOT_COUNT; k++) {
+    int p = (currentSlot + k) % SLOT_COUNT;
+    if (isSafeStop(p)) { rotateToSlot(p); return; }
+  }
+}
+
+// 원점 스위치가 없는 배선이다. 전원을 켜기 전에 사람이 약통의 1번 빈칸을 수령구에 손으로 맞춰 두고,
+// 켜질 때 "지금 1번 칸"이라고 정한다. 모터가 스텝을 놓치면 기기는 알 수 없다 (오픈루프).
+// 칸이 어긋나 보이면 전원을 끄고 손으로 1번 빈칸에 다시 맞춘 뒤 켠다.
 void assumeRestPosition() {
   digitalWrite(PIN_ENABLE, HIGH);  // 쉬는 동안은 드라이버 끔 (돌릴 때만 켠다)
   homingFailed = false;
-  stepper.setCurrentPosition((long)REST_SLOT * STEPS_PER_SLOT);
-  currentSlot = REST_SLOT;
+  stepper.setCurrentPosition(0);
+  currentSlot = EMPTY_A;
   targetSlot = -1;
-  Serial.println("Position set: slot 7 (rest). Align by hand before power on.");
+  Serial.println("Position set: slot 1 (empty). Align by hand before power on.");
 }
 
 // ---------- 먹었어요 ----------
 void markTaken(int slot) {
-  // slot: 칸 index 0~7. 약이 있는 칸(0~5)이면 기록을 남긴다.
+  // slot: 칸 index 0~7. 약이 있는 칸이면 기록을 남긴다.
+  // 놓친 뒤 늦게 먹은 경우는 'L'(늦게 먹음)으로 따로 기록한다.
   int now = nowMinutes();
-  if (slot >= 0 && slot < DOSE_COUNT && doses[slot].date != "") {
+  if (isDosePos(slot) && doses[slot].date != "" && !doses[slot].taken) {
     doses[slot].taken = true;
     doses[slot].takenAt = now;
-    logEvent(doses[slot].date, slot + 1, now, 'T');
+    logEvent(doses[slot].date, slot + 1, now, doses[slot].missedLogged ? 'L' : 'T');
   }
   if (alertSlot == slot) { alertSlot = -1; demoAlert = false; alertSnoozed = false; pendingSound = false; }
   saveSettings();
-  goRest();  // 먹고 나면 쉬는 칸으로 돌아간다
+  // 먹고 나면 그 칸은 빈 칸이다. 돌지 않고 그 자리에 머문다 (다음 약은 대부분 1칸만 돌면 된다).
 }
 
 // ---------- 알림 확인 (5초마다) ----------
@@ -488,13 +531,13 @@ void checkAlerts() {
     if (!demoAlert) {
       time_t ep = doseEpoch(alertSlot);
       if (ep > 0 && nowEp > ep + (long)ALERT_WINDOW_MIN * 60) {
-        // 60분 지남: 놓침으로 기록하고 쉬는 칸으로
+        // 60분 지남: 놓침으로 기록하고 가장 가까운 빈칸으로 숨긴다
         doses[alertSlot].missedLogged = true;
         logEvent(doses[alertSlot].date, alertSlot + 1, doses[alertSlot].minutes, 'M');
         saveSettings();
         alertSlot = -1;
         pendingSound = false;
-        goRest();
+        goHide();
         return;
       }
     }
@@ -508,7 +551,8 @@ void checkAlerts() {
   }
 
   // 새로 알릴 시간이 됐는지 확인
-  for (int i = 0; i < DOSE_COUNT; i++) {
+  for (int i = 0; i < SLOT_COUNT; i++) {
+    if (!isDosePos(i)) continue;
     if (doses[i].taken || doses[i].missedLogged) continue;
     time_t ep = doseEpoch(i);
     if (ep <= 0) continue;
@@ -526,14 +570,15 @@ void checkAlerts() {
   }
 
   // 놓친 약 기록 (알림 창을 넘겼는데 아직 기록 안 된 것 — 전원이 꺼져 있었던 경우 등)
-  for (int i = 0; i < DOSE_COUNT; i++) {
+  for (int i = 0; i < SLOT_COUNT; i++) {
+    if (!isDosePos(i)) continue;
     if (doses[i].taken || doses[i].missedLogged) continue;
     time_t ep = doseEpoch(i);
     if (ep > 0 && nowEp > ep + (long)ALERT_WINDOW_MIN * 60) {
       doses[i].missedLogged = true;
       logEvent(doses[i].date, i + 1, doses[i].minutes, 'M');
       saveSettings();
-      if (currentSlot == i) goRest();
+      if (currentSlot == i) goHide();
     }
   }
 }
@@ -709,7 +754,7 @@ const char PAGE_HTML[] PROGMEM = R"HTML(<!DOCTYPE html>
       <b>소리가 안 나요.</b><br>MP3 모듈·SD카드·스피커를 확인해 주세요. SD카드에 0001.mp3가 있어야 해요.
     </div>
     <div class="notice" id="mp3Unknown" style="display:none">
-      <b>소리는 귀로 확인해야 해요.</b><br>이 약통은 재생 확인 선이 없어요. 설정 탭에서 "소리 테스트"를 눌러 직접 들어 주세요.
+      <b>소리는 귀로 확인해야 해요.</b><br>이 약통은 재생 확인 선이 없어요. 실험 탭에서 "소리 테스트"를 눌러 직접 들어 주세요.
     </div>
     <div class="alert" id="alertBox" style="display:none">
       <h2 id="alertTitle">3번 칸 약 먹을 시간이에요</h2>
@@ -717,20 +762,26 @@ const char PAGE_HTML[] PROGMEM = R"HTML(<!DOCTYPE html>
       <button class="btn green" id="btnTakenAlert">먹었어요</button>
       <button class="btn gray" id="btnSnooze">10분 뒤에 다시 알리기</button>
     </div>
+    <div class="alert" id="lateBox" style="display:none">
+      <h2 id="lateTitle">놓친 약 칸이 열려 있어요</h2>
+      <p style="margin:0 0 6px">늦게 먹었다면 아래 버튼으로 기록해 주세요. 안 먹을 거면 다시 숨겨 주세요.</p>
+      <button class="btn green" id="btnLateTaken">늦게 먹었어요</button>
+      <button class="btn gray" id="btnHideNow">다시 숨기기</button>
+    </div>
 
     <div class="card">
       <h2>지금 약통</h2>
-      <div class="huge"><span id="curSlot">7</span>번 칸</div>
-      <div class="big" id="curSlotDesc" style="font-size:20px">쉬는 칸에 있어요</div>
-      <p class="hint">먹는 시간이 아닐 때는 빈 칸(쉬는 칸)에 멈춰 있어요. 약이 안 보여서 실수로 먹는 일이 없어요.</p>
-      <div class="dial" id="dial"><div class="center"><b id="dialCenter">7번</b><span id="dialCenterSub">쉬는 칸</span></div></div>
+      <div class="huge"><span id="curSlot">1</span>번 칸</div>
+      <div class="big" id="curSlotDesc" style="font-size:20px">빈칸에 있어요</div>
+      <p class="hint">약을 먹으면 그 칸은 빈 칸이 돼서 그 자리에 그대로 있어요. 그래서 다음 약은 대부분 한 칸만 돌아요. 놓친 약은 가장 가까운 빈칸(1번·5번)으로 돌려서 숨겨요.</p>
+      <div class="dial" id="dial"><div class="center"><b id="dialCenter">1번</b><span id="dialCenterSub">빈칸</span></div></div>
       <div class="legend">
         <span><i style="background:#2563eb"></i>지금 여기</span>
         <span><i style="background:#15803d"></i>먹었어요</span>
         <span><i style="background:#fff;border:2px solid #2563eb"></i>다음 약</span>
-        <span><i style="background:#f0f0ee;border:1px dashed #c4c4c0"></i>쉬는 칸</span>
+        <span><i style="background:#f0f0ee;border:1px dashed #c4c4c0"></i>빈칸</span>
       </div>
-      <p class="hint" style="text-align:center;margin-top:10px">통 번호는 1번(위쪽 입구)부터 시계방향으로 8번이에요.</p>
+      <p class="hint" style="text-align:center;margin-top:10px">칸 번호는 약통이 도는 순서예요. 1번·5번은 빈칸, 나머지 6칸에 약이 들어가요.</p>
     </div>
 
     <div class="card">
@@ -745,8 +796,8 @@ const char PAGE_HTML[] PROGMEM = R"HTML(<!DOCTYPE html>
     <div class="card">
       <h2>바로 하기</h2>
       <button class="btn green" id="btnDemo">시연하기 (다음 칸으로 돌리고 소리 내기)</button>
-      <button class="btn gray" id="btnRotateRest">쉬는 칸(7번)으로 돌리기</button>
-      <p class="hint">수동으로 돌리고 싶으면 시간표 탭에서 칸을 눌러 주세요.</p>
+      <button class="btn gray" id="btnRotateRest">빈칸으로 숨기기</button>
+      <p class="hint">놓친 약은 시간표 탭에서 꺼낼 수 있어요. 약을 채울 때는 실험 탭에서 칸을 돌려 주세요.</p>
     </div>
   </section>
 
@@ -764,8 +815,8 @@ const char PAGE_HTML[] PROGMEM = R"HTML(<!DOCTYPE html>
         <span class="tpl" data-med="혈압약">혈압약</span>
       </div>
       <label class="f">얼마나 먹을까요?</label>
-      <button class="pattern sel" id="pat1" type="button"><b>하루 1알 × 6일</b><span>6칸을 쓰고, 7·8번은 쉬는 칸으로 비워둬요</span></button>
-      <button class="pattern" id="pat2" type="button"><b>하루 2알 × 3일</b><span>6칸을 쓰고, 7·8번은 쉬는 칸으로 비워둬요</span></button>
+      <button class="pattern sel" id="pat1" type="button"><b>하루 1알 × 6일</b><span>2·3·4·6·7·8번 칸에 넣고, 1·5번은 빈칸으로 비워둬요</span></button>
+      <button class="pattern" id="pat2" type="button"><b>하루 2알 × 3일</b><span>2·3·4·6·7·8번 칸에 넣고, 1·5번은 빈칸으로 비워둬요</span></button>
       <label class="f">첫날</label>
       <input type="date" id="startDate" value="2026-12-10">
       <label class="f">먹는 시간</label>
@@ -779,7 +830,7 @@ const char PAGE_HTML[] PROGMEM = R"HTML(<!DOCTYPE html>
     <div class="card">
       <h2>이렇게 채워져요</h2>
       <div id="previewList"></div>
-      <p class="hint">7번·8번 칸은 비워둬요. 먹는 시간이 아닐 때는 7번(쉬는 칸)에 멈춰 있어요.</p>
+      <p class="hint">1번·5번 칸은 비워둬요. 약을 놓치면 가장 가까운 빈칸으로 돌려서 숨겨요.</p>
       <button class="btn" id="btnSaveMed">저장하기</button>
     </div>
   </section>
@@ -803,7 +854,7 @@ const char PAGE_HTML[] PROGMEM = R"HTML(<!DOCTYPE html>
     <div class="notice">
       <b>AI는 기록에 있는 내용으로만 대답해요.</b><br>
       약을 먹어도 되는지, 끊어도 되는지, 두 배로 먹어도 되는지는 말하지 않아요. 그런 건 약사나 의사에게 물어보세요.<br>
-      설정에서 Gemini API 키를 넣으면 AI가 복용 기록 기준으로 답해요. 키가 없으면 기록 규칙으로만 답해요.<br>
+      실험 탭에서 Gemini API 키를 넣으면 AI가 복용 기록 기준으로 답해요. 키가 없으면 기록 규칙으로만 답해요.<br>
       채팅은 폰 인터넷이 될 때만 돼요.
     </div>
     <div class="msgs" id="msgs"></div>
@@ -815,8 +866,97 @@ const char PAGE_HTML[] PROGMEM = R"HTML(<!DOCTYPE html>
     <p class="hint" style="text-align:center">나중에 마이크가 붙으면 말로 물어볼 수 있어요.</p>
   </section>
 
-  <!-- ============ 5. 설정 ============ -->
-  <section class="tab" id="tab-settings">
+
+  <section class="tab" id="tab-exp">
+    <div class="card">
+      <h2>시연용 시간 조절</h2>
+      <p class="hint">실제로 몇 시간씩 기다릴 수 없으니 약통 시계를 앞으로 돌려요. 약통을 껐다 켜면 시연 시계는 꺼져요.</p>
+      <div class="kv"><span>약통 시각</span><b id="demoNow">확인 중...</b></div>
+      <div class="kv"><span>시계</span><b id="demoMode">실제 시간</b></div>
+      <button class="btn green" id="btnWarpReset">시연 처음부터 (오늘로 다시 등록, 첫 약 1분 전)</button>
+      <button class="btn" id="btnWarpNext">다음 약 시간으로 이동</button>
+      <div class="row">
+        <button class="btn gray" id="btnWarp10" type="button" style="flex:1">+10분 (다시 알림)</button>
+        <button class="btn gray" id="btnWarp60" type="button" style="flex:1">+1시간 (놓침)</button>
+      </div>
+      <button class="btn gray" id="btnWarpReal">실제 시간으로 돌아가기</button>
+      <p class="hint" id="warpMsg"></p>
+    </div>
+
+    <div class="card">
+      <h2>칸 직접 돌리기 (약 채우기·점검용)</h2>
+      <p class="hint">아직 먹을 시간이 아닌 칸도 돌릴 수 있어요. 어르신이 쓸 때는 쓰지 마세요.</p>
+      <div id="forceGrid" style="display:grid;grid-template-columns:repeat(4,1fr);gap:8px"></div>
+    </div>
+    <div class="card">
+      <h2>모터 상태</h2>
+      <p class="hint">이 탭을 보는 동안 1초마다 새로 읽어요. 모터가 도는데 "걸음 위치"가 그대로면, ESP32가 아니라 배선 쪽(잡음)에서 도는 거예요.</p>
+      <div class="kv"><span>걸음 위치</span><b id="expPos">-</b></div>
+      <div class="kv"><span>남은 걸음</span><b id="expToGo">-</b></div>
+      <div class="kv"><span>돌고 있나요</span><b id="expRun">-</b></div>
+      <div class="kv"><span>지금 칸</span><b id="expSlot">-</b></div>
+      <div class="kv"><span>남은 칸</span><b id="expLeft">-</b></div>
+      <div class="kv"><span>한 바퀴 걸음 수</span><b id="expRev">-</b></div>
+      <div class="kv"><span>켜진 뒤 시간</span><b id="expUp">-</b></div>
+    </div>
+
+    <div class="card">
+      <h2>모터 돌리기</h2>
+      <p class="hint">"멈추기"를 누를 때까지 계속 돌아요. 돌린 뒤에는 칸 위치가 틀어지니, 끝나면 손으로 1번 빈칸에 맞추고 아래 "지금 1번 빈칸에 맞췄어요"를 눌러 주세요.</p>
+      <div class="row">
+        <button class="btn" id="btnExpFwd" type="button">계속 돌리기 (앞)</button>
+        <button class="btn gray" id="btnExpRev" type="button">계속 돌리기 (뒤)</button>
+      </div>
+      <button class="btn" id="btnExpStop" type="button" style="background:var(--red)">모터 멈추기</button>
+    </div>
+
+    <div class="card">
+      <h2>한 칸 보정</h2>
+      <p class="hint">① 손으로 약통을 1번 빈칸에 맞추고 "지금 1번 빈칸에 맞췄어요"를 눌러요. ② "한 칸씩 8번"을 눌러 한 바퀴 돌려 봐요. ③ 처음 자리에 딱 돌아오면 그 숫자가 맞아요. 모자라면 숫자를 올리고, 넘치면 내린 뒤 저장해요.</p>
+      <label class="f">한 바퀴 걸음 수</label>
+      <div class="row">
+        <input type="number" id="expRevIn" value="29" min="8" max="2000" step="1" style="flex:1">
+        <button class="btn small" id="btnExpRevSave" type="button">저장</button>
+      </div>
+      <button class="btn gray" id="btnExpSetRest" type="button">지금 1번 빈칸에 맞췄어요</button>
+      <div class="row">
+        <button class="btn" id="btnExpOne" type="button">한 칸만</button>
+        <button class="btn" id="btnExpEight" type="button">한 칸씩 8번</button>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>N걸음 돌리기</h2>
+      <p class="hint">-2000 ~ 2000걸음. 걸음 하나에 얼마나 도는지 볼 때 써요.</p>
+      <div class="row">
+        <input type="number" id="expSteps" value="6" min="-2000" max="2000" step="1" style="flex:1">
+        <button class="btn small" id="btnExpSteps" type="button">돌리기</button>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>몇 도 돌리기</h2>
+      <p class="hint">-720 ~ 720도. 위의 "한 바퀴 걸음 수"로 걸음을 계산해요 (한 칸 = 45도).</p>
+      <div class="row">
+        <input type="number" id="expDeg" value="45" min="-720" max="720" step="1" style="flex:1">
+        <button class="btn small" id="btnExpDeg" type="button">돌리기</button>
+      </div>
+      <div class="row" style="flex-wrap:wrap;margin-top:10px">
+        <button class="btn small gray expPreset" data-deg="45" type="button">45도</button>
+        <button class="btn small gray expPreset" data-deg="90" type="button">90도</button>
+        <button class="btn small gray expPreset" data-deg="180" type="button">180도</button>
+        <button class="btn small gray expPreset" data-deg="360" type="button">360도</button>
+        <button class="btn small gray expPreset" data-deg="-45" type="button">-45도</button>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>음성 내기</h2>
+      <p class="hint">MP3 모듈 IO_2에 "짧게 누름" 신호를 한 번 보내요. 재생됐는지는 귀로 확인해 주세요. (설정의 소리 켜기와 상관없이 보내요)</p>
+      <button class="btn green" id="btnExpSound" type="button">음성 내기</button>
+    </div>
+
+    <!-- 아래는 예전 설정 탭 내용 -->
     <div class="card">
       <h2>소리</h2>
       <p class="hint">소리는 스피커로 나요. (MP3 모듈 + 스피커) 소리 크기는 MP3 모듈에서 정해져서 여기서 바꿀 수 없어요.</p>
@@ -869,84 +1009,13 @@ const char PAGE_HTML[] PROGMEM = R"HTML(<!DOCTYPE html>
       <div class="kv"><span>소리</span><b>MP3 + 스피커</b></div>
     </div>
   </section>
-
-  <section class="tab" id="tab-exp">
-    <div class="card">
-      <h2>모터 상태</h2>
-      <p class="hint">이 탭을 보는 동안 1초마다 새로 읽어요. 모터가 도는데 "걸음 위치"가 그대로면, ESP32가 아니라 배선 쪽(잡음)에서 도는 거예요.</p>
-      <div class="kv"><span>걸음 위치</span><b id="expPos">-</b></div>
-      <div class="kv"><span>남은 걸음</span><b id="expToGo">-</b></div>
-      <div class="kv"><span>돌고 있나요</span><b id="expRun">-</b></div>
-      <div class="kv"><span>지금 칸</span><b id="expSlot">-</b></div>
-      <div class="kv"><span>남은 칸</span><b id="expLeft">-</b></div>
-      <div class="kv"><span>한 바퀴 걸음 수</span><b id="expRev">-</b></div>
-      <div class="kv"><span>켜진 뒤 시간</span><b id="expUp">-</b></div>
-    </div>
-
-    <div class="card">
-      <h2>모터 돌리기</h2>
-      <p class="hint">"멈추기"를 누를 때까지 계속 돌아요. 돌린 뒤에는 칸 위치가 틀어지니, 끝나면 전원을 끄고 손으로 7번 칸에 맞춰 주세요.</p>
-      <div class="row">
-        <button class="btn" id="btnExpFwd" type="button">계속 돌리기 (앞)</button>
-        <button class="btn gray" id="btnExpRev" type="button">계속 돌리기 (뒤)</button>
-      </div>
-      <button class="btn" id="btnExpStop" type="button" style="background:var(--red)">모터 멈추기</button>
-    </div>
-
-    <div class="card">
-      <h2>한 칸 보정</h2>
-      <p class="hint">① 손으로 약통을 7번 칸에 맞추고 "지금 7번 칸에 맞췄어요"를 눌러요. ② "한 칸씩 8번"을 눌러 한 바퀴 돌려 봐요. ③ 처음 자리에 딱 돌아오면 그 숫자가 맞아요. 모자라면 숫자를 올리고, 넘치면 내린 뒤 저장해요.</p>
-      <label class="f">한 바퀴 걸음 수</label>
-      <div class="row">
-        <input type="number" id="expRevIn" value="29" min="8" max="2000" step="1" style="flex:1">
-        <button class="btn small" id="btnExpRevSave" type="button">저장</button>
-      </div>
-      <button class="btn gray" id="btnExpSetRest" type="button">지금 7번 칸에 맞췄어요</button>
-      <div class="row">
-        <button class="btn" id="btnExpOne" type="button">한 칸만</button>
-        <button class="btn" id="btnExpEight" type="button">한 칸씩 8번</button>
-      </div>
-    </div>
-
-    <div class="card">
-      <h2>N걸음 돌리기</h2>
-      <p class="hint">-2000 ~ 2000걸음. 걸음 하나에 얼마나 도는지 볼 때 써요.</p>
-      <div class="row">
-        <input type="number" id="expSteps" value="6" min="-2000" max="2000" step="1" style="flex:1">
-        <button class="btn small" id="btnExpSteps" type="button">돌리기</button>
-      </div>
-    </div>
-
-    <div class="card">
-      <h2>몇 도 돌리기</h2>
-      <p class="hint">-720 ~ 720도. 위의 "한 바퀴 걸음 수"로 걸음을 계산해요 (한 칸 = 45도).</p>
-      <div class="row">
-        <input type="number" id="expDeg" value="45" min="-720" max="720" step="1" style="flex:1">
-        <button class="btn small" id="btnExpDeg" type="button">돌리기</button>
-      </div>
-      <div class="row" style="flex-wrap:wrap;margin-top:10px">
-        <button class="btn small gray expPreset" data-deg="45" type="button">45도</button>
-        <button class="btn small gray expPreset" data-deg="90" type="button">90도</button>
-        <button class="btn small gray expPreset" data-deg="180" type="button">180도</button>
-        <button class="btn small gray expPreset" data-deg="360" type="button">360도</button>
-        <button class="btn small gray expPreset" data-deg="-45" type="button">-45도</button>
-      </div>
-    </div>
-
-    <div class="card">
-      <h2>음성 내기</h2>
-      <p class="hint">MP3 모듈 IO_2에 "짧게 누름" 신호를 한 번 보내요. 재생됐는지는 귀로 확인해 주세요. (설정의 소리 켜기와 상관없이 보내요)</p>
-      <button class="btn green" id="btnExpSound" type="button">음성 내기</button>
-    </div>
-  </section>
 </div>
 
 <nav>
-  <button data-tab="status" class="on"><span class="ic">●</span>상태</button>
   <button data-tab="register"><span class="ic">＋</span>약 등록</button>
+  <button data-tab="status" class="on"><span class="ic">●</span>상태</button>
   <button data-tab="schedule"><span class="ic">▦</span>시간표</button>
   <button data-tab="chat"><span class="ic">◯</span>채팅</button>
-  <button data-tab="settings"><span class="ic">⚙</span>설정</button>
   <button data-tab="exp"><span class="ic">◆</span>실험</button>
 </nav>
 <div class="toast" id="toast"></div>
@@ -957,20 +1026,20 @@ const char PAGE_HTML[] PROGMEM = R"HTML(<!DOCTYPE html>
 //   now, today, todayLine, nextText, nextMed, todayTakenText, courseText, remainText,
 //   time1, time2, slots: [{n, date, time, state, takenAt}], events: [{date, time, slot, text}] }
 let DB = {
-  medName: "", pattern: "1x6", startDate: "", currentSlot: 7,
+  medName: "", pattern: "1x6", startDate: "", currentSlot: 1, demoClock: false,
   soundOn: true, volume: 20, alertSlot: 0, homingFailed: false,
   mp3Checked: false, mp3Error: false, now: "--:--", today: "",
   todayLine: "", nextText: "없음", nextMed: "", todayTakenText: "",
   courseText: "", remainText: "", time1: "09:00", time2: "19:00",
   slots: [
-    { n: 1, date: "", time: "", state: "planned", takenAt: "" },
+    { n: 1, date: "", time: "", state: "rest", takenAt: "" },
     { n: 2, date: "", time: "", state: "planned", takenAt: "" },
     { n: 3, date: "", time: "", state: "planned", takenAt: "" },
     { n: 4, date: "", time: "", state: "planned", takenAt: "" },
-    { n: 5, date: "", time: "", state: "planned", takenAt: "" },
+    { n: 5, date: "", time: "", state: "rest", takenAt: "" },
     { n: 6, date: "", time: "", state: "planned", takenAt: "" },
-    { n: 7, date: "", time: "", state: "rest", takenAt: "" },
-    { n: 8, date: "", time: "", state: "rest", takenAt: "" }
+    { n: 7, date: "", time: "", state: "planned", takenAt: "" },
+    { n: 8, date: "", time: "", state: "planned", takenAt: "" }
   ],
   events: []
 };
@@ -982,7 +1051,7 @@ function chipFor(s) {
   if (s.state === "taken") return '<span class="chip taken">먹었어요</span>';
   if (s.state === "next") return '<span class="chip next">다음 약</span>';
   if (s.state === "missed") return '<span class="chip missed">놓쳤어요</span>';
-  if (s.state === "rest") return '<span class="chip rest">쉬는 칸</span>';
+  if (s.state === "rest") return '<span class="chip rest">빈칸</span>';
   return '<span class="chip plan">예정</span>';
 }
 
@@ -1010,7 +1079,10 @@ function refreshStatus() {
     document.getElementById("time1").value = d.time1 || "09:00";
     document.getElementById("time2").value = d.time2 || "19:00";
     setPattern(d.pattern === "2x3" ? "2x3" : "1x6");
-    renderDial(); renderSchedule(); renderPastLog();
+    document.getElementById("demoNow").textContent = d.todayLine || "";
+    document.getElementById("demoMode").textContent = d.demoClock ? "시연 시계 사용 중" : "실제 시간";
+    document.getElementById("demoMode").style.color = d.demoClock ? "var(--red)" : "";
+    renderDial(); renderSchedule(); renderPastLog(); renderForceGrid();
   }).catch(function () { /* 서버 응답 없으면 그대로 둔다 */ });
 }
 function renderPastLog() {
@@ -1027,7 +1099,7 @@ function renderPastLog() {
     a.textContent = e.date + " " + e.time + " · " + e.slot + "번 칸";
     const b = document.createElement("b");
     b.textContent = e.text;
-    b.style.color = e.text === "먹었어요" ? "var(--green)" : "var(--red)";
+    b.style.color = e.text === "놓쳤어요" ? "var(--red)" : "var(--green)";
     kv.appendChild(a); kv.appendChild(b);
     el.appendChild(kv);
   });
@@ -1071,16 +1143,24 @@ function renderDial() {
   document.getElementById("curSlot").textContent = cs >= 1 ? cs : "?";
   const cur = cs >= 1 ? DB.slots[cs - 1] : null;
   document.getElementById("curSlotDesc").textContent = !cur ? "위치를 몰라요. 전원을 껐다 켜보세요."
-    : (cur.state === "rest" ? "쉬는 칸에 있어요" : (cur.n + "번 칸에 있어요"));
+    : (cur.state === "rest" ? "빈칸에 있어요" : (cur.state === "taken" ? "먹은 칸(빈 칸)에 있어요" : (cur.n + "번 칸에 있어요")));
   document.getElementById("dialCenter").textContent = cs >= 1 ? cs + "번" : "?";
   document.getElementById("dialCenterSub").textContent = !cur ? "원점 실패"
-    : (({ rest: "쉬는 칸", taken: "먹었어요", next: "다음 약", missed: "놓쳤어요", planned: "예정" })[cur.state] || "");
+    : (({ rest: "빈칸", taken: "먹었어요", next: "다음 약", missed: "놓쳤어요", planned: "예정" })[cur.state] || "");
   const box = document.getElementById("alertBox");
   if (DB.alertSlot) {
     document.getElementById("alertTitle").textContent = DB.alertSlot + "번 칸 약 먹을 시간이에요";
     box.style.display = "block";
   } else {
     box.style.display = "none";
+  }
+  // 놓친 약 칸이 수령구에 와 있으면: 늦게 먹었어요 / 다시 숨기기
+  const late = document.getElementById("lateBox");
+  if (!DB.alertSlot && cur && cur.state === "missed") {
+    document.getElementById("lateTitle").textContent = cur.n + "번 칸 놓친 약이 열려 있어요";
+    late.style.display = "block";
+  } else {
+    late.style.display = "none";
   }
 }
 
@@ -1098,25 +1178,35 @@ function renderSchedule() {
     info.className = "info";
     const t = document.createElement("div");
     t.className = "t";
-    t.textContent = s.state === "rest" ? "쉬는 칸" : (DB.medName + " 1알");
+    t.textContent = s.state === "rest" ? "빈칸" : (DB.medName + " 1알");
     const sub = document.createElement("div");
     sub.className = "s";
-    sub.textContent = s.state === "rest" ? "비워둠 · 먹는 시간이 아닐 때 여기에 멈춰요"
+    sub.textContent = s.state === "rest" ? "비워둠 · 놓친 약을 숨길 때 여기로 와요"
       : (s.date + " " + s.time + (s.state === "taken" && s.takenAt ? " · " + s.takenAt + "에 먹었어요" : ""));
     info.appendChild(t); info.appendChild(sub);
     row.appendChild(num); row.appendChild(info);
     const chip = document.createElement("span");
     chip.innerHTML = chipFor(s);
     row.appendChild(chip);
-    if (s.state !== "rest") {
+    // 돌릴 수 있는 칸: 놓친 칸(확인 창), 먹은 칸, 빈칸. 아직 시간이 안 된 칸은 실험 탭에서만.
+    if (s.state === "missed" || s.state === "taken" || s.state === "rest") {
       const act = document.createElement("div");
       act.style.cssText = "flex-basis:100%;display:flex;gap:8px";
       const b = document.createElement("button");
-      b.className = "btn small gray"; b.textContent = "이 칸으로 돌리기"; b.style.flex = "1";
+      b.className = "btn small gray"; b.style.flex = "1";
+      b.textContent = s.state === "missed" ? "놓친 약 꺼내기" : "이 칸으로 돌리기";
       b.addEventListener("click", function () {
-        post("/api/rotate", "slot=" + (s.n - 1)).then(function () {
+        if (s.state === "missed") {
+          const ok = confirm(s.n + "번 칸은 놓친 약이에요 (" + s.date + " " + s.time + ").\n" +
+            "다음 약: " + (DB.nextText || "없음") + "\n" +
+            "늦게 먹어도 되는지 모르면 약사나 의사에게 먼저 물어보세요.\n이 칸으로 돌릴까요?");
+          if (!ok) return;
+        }
+        post("/api/rotate", "slot=" + (s.n - 1)).then(function (r) { return r.text(); }).then(function (t) {
           refreshStatus();
-          toast(s.n + "번 칸으로 돌리는 중이에요");
+          if (t === "busy") toast("모터가 움직이는 중이에요. 잠시 뒤 다시 눌러 주세요");
+          else if (t !== "ok") toast(t);
+          else { toast(s.n + "번 칸으로 돌리는 중이에요"); showTab("status"); }
         });
       });
       act.appendChild(b); row.appendChild(act);
@@ -1143,16 +1233,17 @@ function dosePlan() {
   const t1 = document.getElementById("time1").value || "09:00";
   const t2 = document.getElementById("time2").value || "19:00";
   const plan = [];
+  const DOSE_N = [2, 3, 4, 6, 7, 8];  // 약이 들어가는 칸 번호 (펌웨어 DOSE_POS + 1)
   if (DB.pattern === "1x6") {
     for (let i = 0; i < 6; i++) {
       const d = new Date(start); d.setDate(d.getDate() + i);
-      plan.push({ n: i + 1, date: fmtDate(d), time: t1 });
+      plan.push({ n: DOSE_N[i], date: fmtDate(d), time: t1 });
     }
   } else {
     for (let i = 0; i < 3; i++) {
       const d = new Date(start); d.setDate(d.getDate() + i);
-      plan.push({ n: i * 2 + 1, date: fmtDate(d), time: t1 });
-      plan.push({ n: i * 2 + 2, date: fmtDate(d), time: t2 });
+      plan.push({ n: DOSE_N[i * 2], date: fmtDate(d), time: t1 });
+      plan.push({ n: DOSE_N[i * 2 + 1], date: fmtDate(d), time: t2 });
     }
   }
   return plan;
@@ -1170,8 +1261,8 @@ function renderPreview() {
   });
   const rest = document.createElement("div");
   rest.className = "kv";
-  const a = document.createElement("span"); a.textContent = "7·8번 칸";
-  const b = document.createElement("b"); b.textContent = "쉬는 칸 (비워둠)";
+  const a = document.createElement("span"); a.textContent = "1·5번 칸";
+  const b = document.createElement("b"); b.textContent = "빈칸 (비워둠)";
   rest.appendChild(a); rest.appendChild(b);
   el.appendChild(rest);
 }
@@ -1226,7 +1317,7 @@ document.getElementById("btnTakenAlert").addEventListener("click", function () {
   if (!n) return;
   post("/api/taken", "slot=" + (n - 1)).then(function () {
     refreshStatus();
-    toast("먹었다고 기록했어요. 쉬는 칸으로 돌아가요");
+    toast("먹었다고 기록했어요. 이 칸은 이제 빈 칸이라 그대로 있어요");
   });
 });
 document.getElementById("btnSnooze").addEventListener("click", function () {
@@ -1235,12 +1326,62 @@ document.getElementById("btnSnooze").addEventListener("click", function () {
     toast("10분 뒤에 다시 알려드릴게요");
   });
 });
-document.getElementById("btnRotateRest").addEventListener("click", function () {
-  post("/api/rotate", "slot=6").then(function () {
+function hideNow() {
+  post("/api/hide", "").then(function () {
     refreshStatus();
-    toast("7번(쉬는 칸)으로 돌렸어요");
+    toast("약이 보이면 가장 가까운 빈칸으로 숨겨요");
+  });
+}
+document.getElementById("btnRotateRest").addEventListener("click", hideNow);
+document.getElementById("btnHideNow").addEventListener("click", hideNow);
+document.getElementById("btnLateTaken").addEventListener("click", function () {
+  const n = DB.currentSlot;
+  if (!n) return;
+  post("/api/taken", "slot=" + (n - 1)).then(function (r) { return r.text(); }).then(function (t) {
+    refreshStatus();
+    toast(t === "ok" ? "늦게 먹었다고 기록했어요" : t);
   });
 });
+
+// ---------- 실험 탭: 시연용 시간 조절 ----------
+function warp(body) {
+  post("/api/warp", body).then(function (r) { return r.text(); }).then(function (t) {
+    document.getElementById("warpMsg").textContent = t;
+    toast(t);
+    refreshStatus();
+  });
+}
+document.getElementById("btnWarpReset").addEventListener("click", function () {
+  if (!confirm("약 등록을 오늘 날짜로 다시 하고, 기록을 지워요. 진행할까요?")) return;
+  warp("mode=reset");
+});
+document.getElementById("btnWarpNext").addEventListener("click", function () { warp("mode=next"); });
+document.getElementById("btnWarp10").addEventListener("click", function () { warp("mode=add&min=10"); });
+document.getElementById("btnWarp60").addEventListener("click", function () { warp("mode=add&min=60"); });
+document.getElementById("btnWarpReal").addEventListener("click", function () {
+  post("/api/warp", "mode=real").then(function () { return sendPhoneTime(); }).then(function () {
+    document.getElementById("warpMsg").textContent = "실제 시간으로 돌아갔어요";
+    refreshStatus();
+  });
+});
+// 칸 직접 돌리기 (force=1): 약 채우기·점검용
+function renderForceGrid() {
+  const g = document.getElementById("forceGrid");
+  g.innerHTML = "";
+  DB.slots.forEach(function (s) {
+    const b = document.createElement("button");
+    b.className = "btn small" + (s.n === DB.currentSlot ? "" : " gray");
+    b.type = "button";
+    b.textContent = s.n + "번" + (s.state === "rest" ? " 빈칸" : "");
+    b.addEventListener("click", function () {
+      post("/api/rotate", "slot=" + (s.n - 1) + "&force=1").then(function (r) { return r.text(); }).then(function (t) {
+        refreshStatus();
+        toast(t === "busy" ? "모터가 움직이는 중이에요" : (t === "ok" ? s.n + "번 칸으로 돌려요" : t));
+      });
+    });
+    g.appendChild(b);
+  });
+}
 
 // ---------- 설정 탭 ----------
 document.getElementById("vol").addEventListener("input", function (e) {
@@ -1318,7 +1459,7 @@ function replyFor(q) {
   if (/돌려/.test(q) && m) {
     const n = parseInt(m[1], 10);
     post("/api/rotate", "slot=" + (n - 1)).then(function () { refreshStatus(); });
-    return n + "번 칸으로 돌릴게요.";
+    return n + "번 칸으로 돌려 볼게요. 아직 먹을 시간이 아닌 약 칸은 돌리지 않아요.";
   }
   return "기록에 있는 것만 답할 수 있어요. '오늘 약 먹었어?'나 '다음 약 언제야?'처럼 물어봐 주세요.";
 }
@@ -1340,14 +1481,14 @@ function addMsg(who, text) {
 }
 // 복용 기록 DB를 AI에게 줄 텍스트로 바꾼다. 이 내용 밖의 답은 금지한다.
 function dbContextText() {
-  const stateKo = { taken: "먹음", missed: "놓침", next: "다음 약", planned: "예정", rest: "쉬는 칸" };
+  const stateKo = { taken: "먹음", missed: "놓침", next: "다음 약", planned: "예정", rest: "빈칸" };
   const lines = [];
   lines.push("기준 시각: " + (DB.today || "날짜 모름") + " " + (DB.now || ""));
   lines.push("약 이름: " + (DB.medName || "등록 안 됨"));
   lines.push("복용 방식: " + (DB.pattern === "2x3" ? "하루 2알 × 3일" : "하루 1알 × 6일"));
   lines.push("지금 칸: " + (DB.currentSlot || "모름") + "번");
   (DB.slots || []).forEach(function (s) {
-    if (s.state === "rest") { lines.push(s.n + "번 칸: 쉬는 칸"); return; }
+    if (s.state === "rest") { lines.push(s.n + "번 칸: 빈칸 (약 없음)"); return; }
     lines.push(s.n + "번 칸: " + (s.date || "날짜 없음") + " " + (s.time || "") +
       ", 상태 " + (stateKo[s.state] || s.state) +
       (s.takenAt ? ", 먹은 시각 " + s.takenAt : ""));
@@ -1464,16 +1605,25 @@ addMsg("ai", "안녕하세요. 기록에 있는 내용으로만 대답해요. �
 
 // ---------- 시작 ----------
 // 페이지가 열리면 폰 시간을 ESP32에 보내서 시간을 맞춘다 (RTC가 없어서 필요).
-fetch("/api/time", {
-  method: "POST",
-  headers: { "Content-Type": "application/x-www-form-urlencoded" },
-  body: "epoch=" + Math.floor(Date.now() / 1000)
-}).catch(function () {});
+// 시연 시계를 쓰는 중이면 약통이 이 값을 무시한다.
+function sendPhoneTime() {
+  return fetch("/api/time", {
+    method: "POST",
+    headers: { "Content-Type": "application/x-www-form-urlencoded" },
+    body: "epoch=" + Math.floor(Date.now() / 1000)
+  }).catch(function () {});
+}
+sendPhoneTime();
 renderDial();
 renderSchedule();
 renderPreview();
+renderForceGrid();
 refreshStatus();
 setInterval(refreshStatus, 5000);
+// 약을 아직 등록 안 했으면 약 등록 탭부터 연다
+fetch("/api/status").then(function (r) { return r.json(); }).then(function (d) {
+  if (!d.startDate && !new URLSearchParams(location.search).get("shot")) showTab("register");
+}).catch(function () {});
 
 // ---------- 실험 탭 ----------
 function expRefresh() {
@@ -1481,7 +1631,7 @@ function expRefresh() {
     document.getElementById("expPos").textContent = d.pos + " 걸음";
     document.getElementById("expToGo").textContent = d.running ? (Math.abs(d.toGo) > 100000 ? "계속" : d.toGo + " 걸음") : "0 걸음";
     document.getElementById("expRun").textContent = d.running ? "돌고 있어요" : "멈춤";
-    document.getElementById("expSlot").textContent = d.slot > 0 ? d.slot + "번 칸" : "모름 (7번에 맞추고 버튼을 눌러 주세요)";
+    document.getElementById("expSlot").textContent = d.slot > 0 ? d.slot + "번 칸" : "모름 (1번 빈칸에 맞추고 버튼을 눌러 주세요)";
     document.getElementById("expLeft").textContent = d.slotsLeft + "칸";
     document.getElementById("expRev").textContent = d.stepsRev + " 걸음";
     if (!expRevLoaded) { document.getElementById("expRevIn").value = d.stepsRev; expRevLoaded = true; }
@@ -1544,6 +1694,7 @@ String statusJson() {
   doc["todayLine"] = today != "" ? (dateLong(today) + " · 지금 " + nowStr())
                                  : "시간을 확인하는 중...";
   doc["timeValid"] = timeOK();
+  doc["demoClock"] = demoClock;
   doc["medName"] = medName;
   doc["pattern"] = pattern;
   doc["startDate"] = startDate;
@@ -1570,7 +1721,8 @@ String statusJson() {
 
   // 오늘 먹었는지
   String takenTxt = "아직 안 먹었어요";
-  for (int i = 0; i < DOSE_COUNT; i++) {
+  for (int i = 0; i < SLOT_COUNT; i++) {
+    if (!isDosePos(i)) continue;
     if (doses[i].taken && doses[i].date == today) {
       takenTxt = "먹었어요 (" + String(i + 1) + "번 칸, " +
                  minutesToStr(doses[i].takenAt) + ")";
@@ -1588,7 +1740,8 @@ String statusJson() {
     doc["courseText"] = "약을 아직 등록 안 했어요";
   }
   int remain = 0;
-  for (int i = 0; i < DOSE_COUNT; i++) {
+  for (int i = 0; i < SLOT_COUNT; i++) {
+    if (!isDosePos(i)) continue;
     if (!doses[i].taken && doses[i].date != "") remain++;
   }
   doc["remainText"] = String(remain) + "번 남았어요";
@@ -1597,7 +1750,7 @@ String statusJson() {
   for (int i = 0; i < SLOT_COUNT; i++) {
     JsonObject s = slots.add<JsonObject>();
     s["n"] = i + 1;
-    if (i < DOSE_COUNT) {
+    if (isDosePos(i)) {
       s["date"] = doses[i].date != "" ? dateShort(doses[i].date) : "";
       s["time"] = minutesToStr(doses[i].minutes);
       s["state"] = slotState(i, nowEp, nextIdx);
@@ -1616,7 +1769,7 @@ String statusJson() {
     e["date"] = dateShort(events[i].date);
     e["time"] = minutesToStr(events[i].minutes);
     e["slot"] = events[i].slot;
-    e["text"] = events[i].type == 'T' ? "먹었어요" : "놓쳤어요";
+    e["text"] = events[i].type == 'T' ? "먹었어요" : (events[i].type == 'L' ? "늦게 먹었어요" : "놓쳤어요");
   }
 
   String out;
@@ -1671,13 +1824,20 @@ void handleRegister() {
   time2Min = t2 < 0 ? 19 * 60 : t2;
   applyCourse();
   saveSettings();
-  goRest();
+  goHide();  // 지금 칸에 새 약이 채워졌으면 가장 가까운 빈칸으로 숨긴다
   server.send(200, "text/plain", "ok");
 }
 
 void handleTaken() {
   int slot = server.arg("slot").toInt();
   if (slot < 0 || slot >= SLOT_COUNT) { server.send(400, "text/plain", "bad slot"); return; }
+  // 알림 중인 칸이거나, 놓친 약 칸으로 직접 돌려서 수령구에 와 있을 때만 기록한다
+  bool lateOk = isDosePos(slot) && doses[slot].missedLogged && !doses[slot].taken &&
+                currentSlot == slot && !motorBusy();
+  if (slot != alertSlot && !lateOk) {
+    server.send(400, "text/plain", "지금 수령구에 와 있는 칸이 아니에요");
+    return;
+  }
   markTaken(slot);
   server.send(200, "text/plain", "ok");
 }
@@ -1685,18 +1845,101 @@ void handleTaken() {
 void handleRotate() {
   int slot = server.arg("slot").toInt();
   if (slot < 0 || slot >= SLOT_COUNT) { server.send(400, "text/plain", "bad slot"); return; }
-  rotateToSlot(slot);
+  // 아직 먹을 시간이 안 된 약 칸은 미리 먹는 걸 막기 위해 돌리지 않는다.
+  // 약을 채우거나 점검할 때는 실험 탭에서 force=1로 돌린다.
+  bool force = server.arg("force") == "1";
+  if (!force && isDosePos(slot) && doses[slot].date != "" &&
+      !doses[slot].taken && !doses[slot].missedLogged) {
+    server.send(403, "text/plain", "아직 먹을 시간이 아닌 칸이에요. 실험 탭에서만 돌릴 수 있어요.");
+    return;
+  }
+  if (currentSlot < 0) { server.send(200, "text/plain", "칸 위치를 몰라요. 1번 빈칸에 맞추고 실험 탭에서 버튼을 눌러 주세요"); return; }
+  if (!rotateToSlot(slot)) { server.send(200, "text/plain", "busy"); return; }
   server.send(200, "text/plain", "ok");
+}
+
+// 지금 칸에 약이 보이면 가장 가까운 빈칸으로 숨긴다
+void handleHide() {
+  goHide();
+  server.send(200, "text/plain", "ok");
+}
+
+// ---------- 시연용 시간 조절 ----------
+// 실제로 몇 시간씩 기다릴 수 없으니 ESP32 안 시계를 앞으로 돌린다.
+// mode=next: 다음 약 시간으로 / mode=add&min=N: N분 뒤로 / mode=reset: 오늘 날짜로 다시 등록하고 첫 약 1분 전으로
+// mode=real: 시연 시계를 끈다 (화면이 폰의 실제 시간을 다시 보낸다)
+void setClock(time_t t) {
+  struct timeval tv = { .tv_sec = t, .tv_usec = 0 };
+  settimeofday(&tv, nullptr);
+  timeValid = true;
+}
+
+void handleWarp() {
+  String mode = server.arg("mode");
+  if (mode == "real") {
+    demoClock = false;
+    server.send(200, "text/plain", "실제 시간으로 돌아가요");
+    return;
+  }
+  if (!timeOK()) { server.send(400, "text/plain", "시간을 먼저 맞춰 주세요"); return; }
+  time_t nowEp = time(nullptr);
+  if (mode == "add") {
+    int m = server.arg("min").toInt();
+    if (m < 1 || m > 24 * 60) { server.send(400, "text/plain", "분이 이상해요"); return; }
+    setClock(nowEp + (time_t)m * 60);
+    demoClock = true;
+    // 알림 중이면 10분마다 다시 알림도 바로 보여준다
+    if (alertSlot >= 0 && m >= REMIND_EVERY_MIN) {
+      lastRemindMs = millis() - (unsigned long)REMIND_EVERY_MIN * 60 * 1000 - 1;
+    }
+    checkAlerts();
+    server.send(200, "text/plain", String(m) + "분 뒤로 옮겼어요: " + nowStr());
+    return;
+  }
+  if (mode == "next") {
+    if (alertSlot >= 0) { server.send(200, "text/plain", "지금 알림 중이에요"); return; }
+    int next = nextDoseIndex(nowEp);
+    if (next < 0) { server.send(200, "text/plain", "남은 약이 없어요"); return; }
+    time_t ep = doseEpoch(next);
+    if (ep > nowEp) setClock(ep);
+    demoClock = true;
+    checkAlerts();
+    server.send(200, "text/plain", String(next + 1) + "번 칸 약 시간으로 옮겼어요: " + nowStr());
+    return;
+  }
+  if (mode == "reset") {
+    if (medName == "") { server.send(400, "text/plain", "약을 먼저 등록해 주세요"); return; }
+    String today = todayStr();
+    startDate = today;
+    applyCourse();
+    eventCount = 0;
+    // 오늘 첫 약 1분 전으로 시계를 맞춘다
+    struct tm t = {0};
+    t.tm_year = today.substring(0, 4).toInt() - 1900;
+    t.tm_mon = today.substring(5, 7).toInt() - 1;
+    t.tm_mday = today.substring(8, 10).toInt();
+    t.tm_hour = time1Min / 60;
+    t.tm_min = time1Min % 60;
+    t.tm_sec = 0;
+    t.tm_isdst = -1;
+    setClock(mktime(&t) - 60);
+    demoClock = true;
+    saveSettings();
+    goHide();
+    server.send(200, "text/plain", "오늘로 다시 등록했어요. 첫 약 1분 전이에요: " + nowStr());
+    return;
+  }
+  server.send(400, "text/plain", "모르는 명령이에요");
 }
 
 // ---------- 실험 탭 (모터·소리 시험용) ----------
 // 걸음을 직접 보내는 실험(계속 돌리기, 몇 도, N걸음)을 하면 칸 위치를 모르게 된다 (currentSlot = -1).
-// 손으로 7번 칸에 맞춘 뒤 "지금 7번 칸에 맞췄어요"를 누르면 다시 칸 위치를 안다.
+// 손으로 1번 빈칸에 맞춘 뒤 "지금 1번 빈칸에 맞췄어요"를 누르면 다시 칸 위치를 안다.
 void expClearQueue() {
   slotsToGo = 0;
   slotMoving = false;
   targetSlot = -1;
-  returnToRest = false;
+  pendingHide = false;
 }
 
 // 걸음을 직접 보낸다 (칸 계산 없음). 칸 위치는 모름으로 바뀐다.
@@ -1721,7 +1964,7 @@ void handleExpStop() {
   expClearQueue();
   currentSlot = -1;
   Serial.printf("[EXP] stop pos=%ld\n", stepper.currentPosition());
-  server.send(200, "text/plain", "멈췄어요. 손으로 7번 칸에 맞추고 '지금 7번 칸에 맞췄어요'를 눌러 주세요");
+  server.send(200, "text/plain", "멈췄어요. 손으로 1번 빈칸에 맞추고 '지금 1번 빈칸에 맞췄어요'를 눌러 주세요");
 }
 
 // 몇 도 돌리기: deg는 -720 ~ 720. "한 바퀴 걸음 수" 기준으로 걸음을 계산한다.
@@ -1780,13 +2023,13 @@ void handleExpRev() {
   server.send(200, "text/plain", "저장했어요: 한 바퀴 " + String(stepsRev) + "걸음 (칸별 " + parts + ")");
 }
 
-// 손으로 7번 칸에 맞춘 뒤 누른다: 지금 위치를 7번 칸으로 정한다
+// 손으로 1번 빈칸에 맞춘 뒤 누른다: 지금 위치를 1번 칸으로 정한다
 void handleExpSetRest() {
   if (motorBusy()) { server.send(200, "text/plain", "모터가 도는 중이에요. 먼저 멈춰 주세요"); return; }
   expClearQueue();
-  currentSlot = REST_SLOT;
-  Serial.println("[EXP] set rest: slot 7");
-  server.send(200, "text/plain", "지금 위치를 7번 칸으로 정했어요");
+  currentSlot = EMPTY_A;
+  Serial.println("[EXP] set home: slot 1");
+  server.send(200, "text/plain", "지금 위치를 1번 빈칸으로 정했어요");
 }
 
 // 음성 내기: 설정의 "소리 켜기"와 상관없이 IO_2 신호를 한 번 보낸다
@@ -1888,6 +2131,10 @@ void handleTime() {
     server.send(400, "text/plain", "epoch 이상함");
     return;
   }
+  if (demoClock) {  // 시연 시계를 쓰는 중이면 폰 시간으로 덮어쓰지 않는다
+    server.send(200, "text/plain", "demo");
+    return;
+  }
   struct timeval tv = { .tv_sec = (time_t)epoch, .tv_usec = 0 };
   settimeofday(&tv, nullptr);
   timeValid = true;
@@ -1918,7 +2165,7 @@ void handleDemo() {
   }
   time_t nowEp = timeOK() ? time(nullptr) : 0;
   int next = nextDoseIndex(nowEp);
-  int slot = next >= 0 ? next : 0;  // 등록된 약이 없으면 1번 칸으로
+  int slot = next >= 0 ? next : DOSE_POS[0];  // 등록된 약이 없으면 첫 약 칸(2번)으로
   rotateToSlot(slot);
   alertSlot = slot;
   demoAlert = true;  // checkAlerts가 이 알림을 끄지 않는다
@@ -1944,6 +2191,7 @@ void setup() {
   pinMode(PIN_BTN_OK, INPUT_PULLUP);
   pinMode(PIN_BTN_SNOOZE, INPUT_PULLUP);
 
+  stepper.setPinsInverted(DIR_INVERT, false, false);  // 회전 방향이 반대면 DIR_INVERT만 바꾼다
   stepper.setMaxSpeed(MOTOR_MAX_SPEED);
   stepper.setAcceleration(MOTOR_ACCEL);
   stepper.setCurrentPosition(0);
@@ -1994,6 +2242,8 @@ void setup() {
   server.on("/api/time", HTTP_POST, handleTime);
   server.on("/api/wifi", HTTP_POST, handleWifi);
   server.on("/api/demo", HTTP_POST, handleDemo);
+  server.on("/api/hide", HTTP_POST, handleHide);
+  server.on("/api/warp", HTTP_POST, handleWarp);
   server.on("/api/exp/run", HTTP_POST, handleExpRun);
   server.on("/api/exp/stop", HTTP_POST, handleExpStop);
   server.on("/api/exp/deg", HTTP_POST, handleExpDeg);
@@ -2006,7 +2256,7 @@ void setup() {
   server.begin();
   Serial.println("Web server started");
 
-  // 원점 스위치 없음: 손으로 7번(쉬는 칸)에 맞춰 놓고 켰다고 가정한다
+  // 원점 스위치 없음: 손으로 1번 빈칸을 수령구에 맞춰 놓고 켰다고 가정한다
   assumeRestPosition();
   // ENABLE은 돌릴 때만 LOW. 멈춰 있으면 loop()에서 HIGH(끔)로 돌린다.
   Serial.println("Ready");
@@ -2044,10 +2294,10 @@ void loop() {
         lastRemindMs = millis();
       }
     }
-    // 회전 중이라 쉬는 칸으로 못 갔으면 지금 간다
-    if (returnToRest) {
-      returnToRest = false;
-      rotateToSlot(REST_SLOT);
+    // 회전 중이라 빈칸으로 못 숨겼으면 지금 숨긴다
+    if (pendingHide) {
+      pendingHide = false;
+      goHide();
     }
   }
 
