@@ -114,19 +114,25 @@ int volumeLevel = 20;          // MP3 볼륨 0~30 (IO_2 배선에서는 기기�
 int currentSlot = -1;          // 지금 약통이 가리키는 칸 (0~7, -1 = 모름/원점 실패)
 int targetSlot = -1;           // 회전 중인 목표 칸 (-1 = 정지 상태)
 int alertSlot = -1;            // 지금 알림 중인 칸 (dose index 0~5, -1 = 없음)
-bool demoAlert = false;        // 시연 알림이면 checkAlerts가 끄지 않는다
+bool demoAlert = false;        // 시연 알림이면 checkAlerts가 끄지 않는다 (대신 loop()가 30초 뒤 안먹음 처리)
+unsigned long demoAlertMs = 0; // 시연 알림 칸에 도착한 시각. 여기서 DEMO_MISS_SEC 지나면 안먹음
+#define DEMO_MISS_SEC 30       // 시연에서 "먹었어요"를 안 누르고 넘어가면 이 시간 뒤 안먹음으로 기록
+#define USE_HW_BUTTONS 0       // 택트 스위치(GPIO 4·5)를 읽을지. 지금 배선에는 없어서 0
+bool demoSession = false;      // 시연 탭에서 "시연 시작"을 눌렀다. 이때는 시간이 돼도 자동 알림을 하지 않는다 (재부팅하면 꺼짐)
 bool alertSnoozed = false;     // 10분 뒤 다시 알림 (그동안 화면 알림 숨김)
 bool pendingHide = false;      // 회전 중이라 빈칸으로 못 숨겼으면, 끝나고 다시 시도
 bool demoClock = false;        // 시연용 시간 조절 중. 이때는 폰이 보내는 시간으로 덮어쓰지 않는다 (재부팅하면 꺼짐)
 bool pendingSound = false;     // 알림 칸으로 회전 중. 칸에 도착한 뒤 loop()에서 소리를 낸다
 // 한 칸씩 끊어 돌리기 (2026-12-12): 여러 칸을 갈 때도 "한 칸 이동 → 잠깐 멈춤 → 한 칸 이동"
-int stepsRev = 29;             // 한 바퀴 걸음 수 (실험 탭에서 보정하고 기기에 저장)
+int stepsRev = 32;             // 한 바퀴 걸음 수 (실험 탭에서 보정하고 기기에 저장). 32 + 4초 쉬기에서 칸이 정확했다 (2026-12-12 눈으로 확인)
+float motorSpeed = MOTOR_MAX_SPEED;  // 최고 속도 (걸음/초). 실험 탭에서 바꾸고 기기에 저장
+float motorAccel = MOTOR_ACCEL;      // 가속 (걸음/초²). 작을수록 천천히 출발하고 천천히 선다
 int slotsToGo = 0;             // 앞으로 더 가야 할 칸 수 (지금 도는 한 칸은 빼고)
 int moveFromSlot = 0;          // 지금 도는 한 칸이 출발한 칸 (0~7). 칸별 걸음 나누기 계산용
 bool slotMoving = false;       // 한 칸 이동 중
 bool trackSlot = true;         // 한 칸 이동이 끝날 때 currentSlot을 갱신할지 (위치를 모르면 false)
 unsigned long slotMoveEndMs = 0;
-#define SLOT_PAUSE_MS 300      // 칸과 칸 사이에 쉬는 시간
+#define SLOT_PAUSE_MS 3000     // 칸과 칸 사이에 쉬는 시간 (쉬는 동안 드라이버는 끔). 4초에서 칸이 정확했다 (2026-12-12 눈으로 확인). 2026-12-13 사용자 요청으로 3초
 unsigned long lastRemindMs = 0;
 bool homingFailed = false;
 bool mp3Checked = false;       // 재생 확인 가능 여부. IO_2 배선은 BUSY 선이 없어 확인할 수 없으므로 항상 false
@@ -310,8 +316,11 @@ void saveSettings() {
   }
   prefs.putInt("layout", 2);  // 2 = 빈칸 1·5번 배치
   prefs.putBool("soundOn", soundOn);
+  prefs.putBool("demoSess", demoSession);  // 시연 모드도 저장 (껐다 켜도 자동 알림이 안 울리게)
   prefs.putInt("volume", volumeLevel);
   prefs.putInt("stepsRev", stepsRev);
+  prefs.putFloat("mSpeed", motorSpeed);
+  prefs.putFloat("mAccel", motorAccel);
   prefs.putString("events", encodeEvents());
   prefs.end();
 }
@@ -344,9 +353,14 @@ void loadSettings() {
     if (!isDosePos(i)) { doses[i].date = ""; doses[i].minutes = -1; }
   }
   soundOn = prefs.getBool("soundOn", true);
+  demoSession = prefs.getBool("demoSess", false);
   volumeLevel = prefs.getInt("volume", 20);
-  stepsRev = prefs.getInt("stepsRev", 29);
-  if (stepsRev < 8 || stepsRev > 2000) stepsRev = 29;
+  stepsRev = prefs.getInt("stepsRev", 32);
+  if (stepsRev < 8 || stepsRev > 2000) stepsRev = 32;
+  motorSpeed = prefs.getFloat("mSpeed", MOTOR_MAX_SPEED);
+  if (motorSpeed < 1 || motorSpeed > 1000) motorSpeed = MOTOR_MAX_SPEED;
+  motorAccel = prefs.getFloat("mAccel", MOTOR_ACCEL);
+  if (motorAccel < 1 || motorAccel > 5000) motorAccel = MOTOR_ACCEL;
   decodeEvents(prefs.getString("events", ""));
   prefs.end();
 }
@@ -395,8 +409,9 @@ String slotState(int i, time_t nowEpoch, int nextIdx) {
   if (!isDosePos(i)) return "rest";
   if (doses[i].date == "" || doses[i].minutes < 0) return "planned";
   if (doses[i].taken) return "taken";
+  if (doses[i].missedLogged) return "missed";  // 시연에서 안먹음 처리한 칸 (시간 전이어도 놓침)
   time_t ep = doseEpoch(i);
-  if (ep > 0 && nowEpoch > 0 && nowEpoch > ep + (long)ALERT_WINDOW_MIN * 60) return "missed";
+  if (!demoSession && ep > 0 && nowEpoch > 0 && nowEpoch > ep + (long)ALERT_WINDOW_MIN * 60) return "missed";
   if (i == nextIdx) return "next";
   return "planned";
 }
@@ -408,9 +423,10 @@ int nextDoseIndex(time_t nowEpoch) {
   for (int i = 0; i < SLOT_COUNT; i++) {
     if (!isDosePos(i)) continue;
     if (doses[i].taken) continue;
+    if (doses[i].missedLogged) continue;  // 안먹음으로 기록된 칸
     time_t ep = doseEpoch(i);
     if (ep <= 0) continue;
-    if (nowEpoch > 0 && nowEpoch > ep + (long)ALERT_WINDOW_MIN * 60) continue;  // 이미 놓침
+    if (!demoSession && nowEpoch > 0 && nowEpoch > ep + (long)ALERT_WINDOW_MIN * 60) continue;  // 이미 놓침 (시연 중에는 시간 무시)
     if (best < 0 || ep < bestEp) { best = i; bestEp = ep; }
   }
   return best;
@@ -468,6 +484,7 @@ bool rotateToSlot(int slot) {
     return false;
   }
   int k = (slot - currentSlot + SLOT_COUNT) % SLOT_COUNT;  // 앞으로 몇 칸
+  Serial.printf("Rotate: slot %d -> %d (%d slots)\n", currentSlot + 1, slot + 1, k);
   moveFromSlot = currentSlot;
   trackSlot = true;
   slotsToGo = k;
@@ -476,22 +493,38 @@ bool rotateToSlot(int slot) {
   return true;
 }
 
-// 약이 안 보이는 칸인가: 빈칸, 먹은 칸, 날짜가 없는 칸
+// 멈춰 설 칸인가: 빈칸(1번, 5번)만. (2026-12-13 변경: 먹은 칸에는 머무르지 않는다)
 bool isSafeStop(int p) {
-  if (!isDosePos(p)) return true;
-  return doses[p].taken || doses[p].date == "";
+  return p == EMPTY_A || p == EMPTY_B;
 }
 
-// 약을 숨긴다: 지금 칸에 약이 남아 있으면 앞쪽의 가장 가까운 안전한 칸으로 간다.
+// 빈칸으로 간다: 지금 칸이 빈칸이 아니면 앞쪽의 가장 가까운 빈칸(1번 또는 5번)으로 간다.
 // 빈칸 두 개가 마주 보고 있어서 최대 4칸이면 닿는다. 회전 중이면 끝난 뒤 다시 시도한다.
+// 먹었어요 / 안먹음 / 약 등록 뒤에 부른다.
 void goHide() {
   if (motorBusy()) { pendingHide = true; return; }
   if (currentSlot < 0) return;  // 위치를 모르면 돌리지 않는다 (실험 탭에서 1번 빈칸 맞춤 필요)
-  if (isSafeStop(currentSlot)) return;  // 이미 약이 안 보이는 칸
+  if (isSafeStop(currentSlot)) return;  // 이미 빈칸
   for (int k = 1; k < SLOT_COUNT; k++) {
     int p = (currentSlot + k) % SLOT_COUNT;
     if (isSafeStop(p)) { rotateToSlot(p); return; }
   }
+}
+
+// 알림 중인 칸을 안먹음으로 기록하고 빈칸으로 간다 (실제 알림 60분 경과, 시연 30초 경과 공통)
+void markMissedAndHide() {
+  if (alertSlot < 0) return;
+  if (!doses[alertSlot].missedLogged && !doses[alertSlot].taken) {
+    doses[alertSlot].missedLogged = true;
+    logEvent(doses[alertSlot].date, alertSlot + 1, doses[alertSlot].minutes, 'M');
+    saveSettings();
+  }
+  Serial.printf("Missed: slot %d -> go to empty slot\n", alertSlot + 1);
+  alertSlot = -1;
+  demoAlert = false;
+  alertSnoozed = false;
+  pendingSound = false;
+  goHide();
 }
 
 // 원점 스위치가 없는 배선이다. 전원을 켜기 전에 사람이 약통의 1번 빈칸을 수령구에 손으로 맞춰 두고,
@@ -516,13 +549,17 @@ void markTaken(int slot) {
     doses[slot].takenAt = now;
     logEvent(doses[slot].date, slot + 1, now, doses[slot].missedLogged ? 'L' : 'T');
   }
-  if (alertSlot == slot) { alertSlot = -1; demoAlert = false; alertSnoozed = false; pendingSound = false; }
+  if (alertSlot == slot) {
+    alertSlot = -1; demoAlert = false; alertSnoozed = false; pendingSound = false;
+  }
   saveSettings();
-  // 먹고 나면 그 칸은 빈 칸이다. 돌지 않고 그 자리에 머문다 (다음 약은 대부분 1칸만 돌면 된다).
+  // 먹고 나면 앞쪽의 가장 가까운 빈칸(1번 또는 5번)으로 간다 (2026-12-13 변경)
+  goHide();
 }
 
 // ---------- 알림 확인 (5초마다) ----------
 void checkAlerts() {
+  if (demoSession) return;  // 시연 중에는 시간으로 움직이는 동작이 하나도 없다 (버튼으로만 진행)
   if (!timeOK()) return;  // 시간을 아직 모르면 알림 안 함
   time_t nowEp = time(nullptr);
 
@@ -531,13 +568,8 @@ void checkAlerts() {
     if (!demoAlert) {
       time_t ep = doseEpoch(alertSlot);
       if (ep > 0 && nowEp > ep + (long)ALERT_WINDOW_MIN * 60) {
-        // 60분 지남: 놓침으로 기록하고 가장 가까운 빈칸으로 숨긴다
-        doses[alertSlot].missedLogged = true;
-        logEvent(doses[alertSlot].date, alertSlot + 1, doses[alertSlot].minutes, 'M');
-        saveSettings();
-        alertSlot = -1;
-        pendingSound = false;
-        goHide();
+        // 60분 지남: 안먹음으로 기록하고 가장 가까운 빈칸으로 간다
+        markMissedAndHide();
         return;
       }
     }
@@ -549,6 +581,9 @@ void checkAlerts() {
     }
     return;
   }
+
+  // 시연 중에는 시간이 돼도 자동으로 알리거나 놓침 처리하지 않는다 (시연 탭 버튼으로만 진행)
+  if (demoSession) return;
 
   // 새로 알릴 시간이 됐는지 확인
   for (int i = 0; i < SLOT_COUNT; i++) {
@@ -759,6 +794,7 @@ const char PAGE_HTML[] PROGMEM = R"HTML(<!DOCTYPE html>
     <div class="alert" id="alertBox" style="display:none">
       <h2 id="alertTitle">3번 칸 약 먹을 시간이에요</h2>
       <p style="margin:0 0 6px">스피커로 소리가 나요. 먹고 나서 아래 버튼을 눌러 주세요.</p>
+      <p id="demoLeftText" style="margin:0 0 6px;font-weight:bold;display:none"></p>
       <button class="btn green" id="btnTakenAlert">먹었어요</button>
       <button class="btn gray" id="btnSnooze">10분 뒤에 다시 알리기</button>
     </div>
@@ -867,6 +903,32 @@ const char PAGE_HTML[] PROGMEM = R"HTML(<!DOCTYPE html>
   </section>
 
 
+  <section class="tab" id="tab-demo">
+    <div class="card">
+      <h2>시연</h2>
+      <p class="hint">빈칸(1번)을 수령구에 맞춘 상태에서 시작해요. 시작을 누르면 오늘 날짜로 약 6번이 등록만 되고 약통은 움직이지 않아요. 그다음은 버튼을 누를 때만 움직여요. 시연 중에는 시간이 돼도 자동 알림이 울리지 않아요.</p>
+      <div class="kv"><span>지금</span><b id="dmState">확인 중...</b></div>
+      <button class="btn green" id="btnDmStart">시연 시작 (오늘로 약 자동 등록)</button>
+      <div class="row">
+        <button class="btn green" id="btnDmTaken" type="button" style="flex:1">먹었어요</button>
+        <button class="btn gray" id="btnDmMiss" type="button" style="flex:1">안 먹고 넘기기</button>
+      </div>
+      <p class="hint">먹었어요 → 먹음 기록, 안 먹고 넘기기 → 안먹음 기록. 둘 다 가장 가까운 빈칸(1번·5번)으로 가서 멈춰요.</p>
+      <button class="btn" id="btnDmTime">시간이 됨 (다음 약 칸으로 이동 + 알림)</button>
+      <p class="hint">약통은 한 칸 움직이고 3초 쉬고, 또 한 칸 움직여요.</p>
+    </div>
+    <div class="card">
+      <h2>결과 보기</h2>
+      <div class="row">
+        <button class="btn gray" id="btnDmStatus" type="button" style="flex:1">상태</button>
+        <button class="btn gray" id="btnDmSched" type="button" style="flex:1">시간표</button>
+        <button class="btn gray" id="btnDmChat" type="button" style="flex:1">채팅</button>
+      </div>
+      <p class="hint">채팅에서 "오늘 약 먹었어?"라고 물어보면 방금 기록으로 답해요.</p>
+      <button class="btn gray" id="btnDmEnd">시연 끝내기 (시간 되면 자동 알림 다시 켜기)</button>
+    </div>
+  </section>
+
   <section class="tab" id="tab-exp">
     <div class="card">
       <h2>시연용 시간 조절</h2>
@@ -915,7 +977,7 @@ const char PAGE_HTML[] PROGMEM = R"HTML(<!DOCTYPE html>
       <p class="hint">① 손으로 약통을 1번 빈칸에 맞추고 "지금 1번 빈칸에 맞췄어요"를 눌러요. ② "한 칸씩 8번"을 눌러 한 바퀴 돌려 봐요. ③ 처음 자리에 딱 돌아오면 그 숫자가 맞아요. 모자라면 숫자를 올리고, 넘치면 내린 뒤 저장해요.</p>
       <label class="f">한 바퀴 걸음 수</label>
       <div class="row">
-        <input type="number" id="expRevIn" value="29" min="8" max="2000" step="1" style="flex:1">
+        <input type="number" id="expRevIn" value="32" min="8" max="2000" step="1" style="flex:1">
         <button class="btn small" id="btnExpRevSave" type="button">저장</button>
       </div>
       <button class="btn gray" id="btnExpSetRest" type="button">지금 1번 빈칸에 맞췄어요</button>
@@ -923,6 +985,16 @@ const char PAGE_HTML[] PROGMEM = R"HTML(<!DOCTYPE html>
         <button class="btn" id="btnExpOne" type="button">한 칸만</button>
         <button class="btn" id="btnExpEight" type="button">한 칸씩 8번</button>
       </div>
+    </div>
+
+    <div class="card">
+      <h2>회전 속도</h2>
+      <p class="hint">숫자가 작을수록 천천히 돌아요. 원판이 너무 세게 돌아서 더 가 버리면 둘 다 낮춰 보세요. 처음 값: 속도 50, 가속 25. (너무 낮추면 모터가 켜져 있는 시간이 길어져요)</p>
+      <label class="f">최고 속도 (걸음/초, 1~1000)</label>
+      <input type="number" id="expSpeedIn" value="50" min="1" max="1000" step="1">
+      <label class="f">가속 (걸음/초², 1~5000) — 작을수록 살살 출발하고 살살 멈춰요</label>
+      <input type="number" id="expAccelIn" value="25" min="1" max="5000" step="1">
+      <button class="btn" id="btnExpSpeedSave" type="button">속도 저장</button>
     </div>
 
     <div class="card">
@@ -1016,6 +1088,7 @@ const char PAGE_HTML[] PROGMEM = R"HTML(<!DOCTYPE html>
   <button data-tab="status" class="on"><span class="ic">●</span>상태</button>
   <button data-tab="schedule"><span class="ic">▦</span>시간표</button>
   <button data-tab="chat"><span class="ic">◯</span>채팅</button>
+  <button data-tab="demo"><span class="ic">▶</span>시연</button>
   <button data-tab="exp"><span class="ic">◆</span>실험</button>
 </nav>
 <div class="toast" id="toast"></div>
@@ -1082,7 +1155,7 @@ function refreshStatus() {
     document.getElementById("demoNow").textContent = d.todayLine || "";
     document.getElementById("demoMode").textContent = d.demoClock ? "시연 시계 사용 중" : "실제 시간";
     document.getElementById("demoMode").style.color = d.demoClock ? "var(--red)" : "";
-    renderDial(); renderSchedule(); renderPastLog(); renderForceGrid();
+    renderDial(); renderSchedule(); renderPastLog(); renderForceGrid(); renderDemo();
   }).catch(function () { /* 서버 응답 없으면 그대로 둔다 */ });
 }
 function renderPastLog() {
@@ -1151,6 +1224,17 @@ function renderDial() {
   if (DB.alertSlot) {
     document.getElementById("alertTitle").textContent = DB.alertSlot + "번 칸 약 먹을 시간이에요";
     box.style.display = "block";
+    // 시연이면: 안 누르면 몇 초 뒤 안먹음으로 기록되는지 보여준다
+    const dl = document.getElementById("demoLeftText");
+    if (DB.demoLeft === -1) {
+      dl.textContent = "약 칸으로 가는 중이에요";
+      dl.style.display = "block";
+    } else if (DB.demoLeft > 0) {
+      dl.textContent = "시연: " + DB.demoLeft + "초 안에 안 누르면 안 드신 걸로 기록돼요";
+      dl.style.display = "block";
+    } else {
+      dl.style.display = "none";
+    }
   } else {
     box.style.display = "none";
   }
@@ -1304,12 +1388,79 @@ document.getElementById("btnSaveMed").addEventListener("click", function () {
   });
 });
 
+// ---------- 시연 탭 ----------
+function renderDemo() {
+  const el = document.getElementById("dmState");
+  if (!el) return;
+  let txt;
+  if (DB.alertSlot) {
+    txt = DB.alertSlot + "번 칸 알림 중";
+    if (DB.demoLeft === -1) txt += " (칸으로 가는 중)";
+    else if (DB.demoLeft > 0) txt += " · " + DB.demoLeft + "초 남음";
+  } else if (!DB.demoSession) {
+    txt = "시연 시작 전";
+  } else if (DB.nextText) {
+    txt = "멈춤 · 시간이 됨을 누르면 다음 약(" + DB.nextText + ")으로 가요";
+  } else {
+    txt = "남은 약이 없어요 (시연 시작을 다시 누르면 처음부터)";
+  }
+  el.textContent = txt;
+  // 시연 중이면 시작 버튼 색과 글자를 바꾼다
+  const sb = document.getElementById("btnDmStart");
+  if (DB.demoSession) {
+    sb.textContent = "시연 진행 중... (다시 누르면 처음부터)";
+    sb.style.background = "#f59e0b";
+  } else {
+    sb.textContent = "시연 시작 (오늘로 약 자동 등록)";
+    sb.style.background = "";
+  }
+}
+function demoPost(path, okMsg) {
+  return post(path, "").then(function (r) { return r.text(); }).then(function (t) {
+    refreshStatus();
+    if (t === "ok") toast(okMsg);
+    else if (t === "busy") toast("모터가 움직이는 중이에요. 잠시 뒤 다시 눌러 주세요");
+    else if (t === "no dose") toast("남은 약이 없어요. 시연 시작을 다시 눌러 주세요");
+    else if (t === "slot unknown") toast("칸 위치를 몰라요. 실험 탭에서 1번 빈칸을 맞춰 주세요");
+    else if (t === "already alerting") toast("이미 약 칸에 와 있어요. 먹었어요나 안 먹고 넘기기를 눌러 주세요");
+    else toast(t);
+  });
+}
+document.getElementById("btnDmStart").addEventListener("click", function () {
+  if (DB.demoSession && !confirm("시연을 처음부터 다시 할까요? 지금까지 기록이 지워져요.")) return;
+  demoPost("/api/demo/start", "시연을 시작했어요. 시간이 됨을 누르면 첫 약 칸으로 가요");
+});
+document.getElementById("btnDmTime").addEventListener("click", function () {
+  if (!DB.demoSession) { toast("먼저 시연 시작을 눌러 주세요"); return; }
+  demoPost("/api/demo", "다음 약 칸으로 한 칸씩 가요. 도착하면 소리가 나요");
+});
+document.getElementById("btnDmTaken").addEventListener("click", function () {
+  const n = DB.alertSlot;
+  if (!n) { toast("먼저 시간이 됨을 눌러 주세요"); return; }
+  post("/api/taken", "slot=" + (n - 1)).then(function (r) { return r.text(); }).then(function (t) {
+    refreshStatus();
+    toast(t === "ok" ? "먹음으로 기록했어요. 가장 가까운 빈칸으로 가요" : t);
+  });
+});
+document.getElementById("btnDmMiss").addEventListener("click", function () {
+  demoPost("/api/demo/miss", "안먹음으로 기록했어요. 가장 가까운 빈칸으로 가요");
+});
+document.getElementById("btnDmEnd").addEventListener("click", function () {
+  demoPost("/api/demo/end", "시연을 끝냈어요. 이제 시간이 되면 자동으로 알려요");
+});
+document.getElementById("btnDmStatus").addEventListener("click", function () { showTab("status"); });
+document.getElementById("btnDmSched").addEventListener("click", function () { showTab("schedule"); });
+document.getElementById("btnDmChat").addEventListener("click", function () { showTab("chat"); });
+
 // ---------- 상태 탭 동작 ----------
 document.getElementById("btnDemo").addEventListener("click", function () {
   post("/api/demo", "").then(function (r) { return r.text(); }).then(function (t) {
     refreshStatus();
     if (t === "busy") toast("모터가 움직이는 중이에요. 잠시 뒤 다시 눌러 주세요");
-    else toast("다음 칸으로 돌린 뒤 소리를 내요");
+    else if (t === "no dose") toast("약을 먼저 등록해 주세요 (남은 약이 없어요)");
+    else if (t === "slot unknown") toast("칸 위치를 몰라요. 실험 탭에서 1번 빈칸을 맞춰 주세요");
+    else if (t === "already alerting") toast("이미 알림 중이에요");
+    else toast("약 칸으로 돌린 뒤 소리를 내요. " + "30초 안에 먹었어요를 눌러 보세요");
   });
 });
 document.getElementById("btnTakenAlert").addEventListener("click", function () {
@@ -1317,7 +1468,7 @@ document.getElementById("btnTakenAlert").addEventListener("click", function () {
   if (!n) return;
   post("/api/taken", "slot=" + (n - 1)).then(function () {
     refreshStatus();
-    toast("먹었다고 기록했어요. 이 칸은 이제 빈 칸이라 그대로 있어요");
+    toast("먹었다고 기록했어요. 가장 가까운 빈칸으로 돌아가요");
   });
 });
 document.getElementById("btnSnooze").addEventListener("click", function () {
@@ -1634,7 +1785,12 @@ function expRefresh() {
     document.getElementById("expSlot").textContent = d.slot > 0 ? d.slot + "번 칸" : "모름 (1번 빈칸에 맞추고 버튼을 눌러 주세요)";
     document.getElementById("expLeft").textContent = d.slotsLeft + "칸";
     document.getElementById("expRev").textContent = d.stepsRev + " 걸음";
-    if (!expRevLoaded) { document.getElementById("expRevIn").value = d.stepsRev; expRevLoaded = true; }
+    if (!expRevLoaded) {
+      document.getElementById("expRevIn").value = d.stepsRev;
+      document.getElementById("expSpeedIn").value = Math.round(d.mSpeed);
+      document.getElementById("expAccelIn").value = Math.round(d.mAccel);
+      expRevLoaded = true;
+    }
     document.getElementById("expUp").textContent = d.uptime + "초";
   }).catch(function () {});
 }
@@ -1660,6 +1816,10 @@ document.getElementById("btnExpRevSave").addEventListener("click", function () {
   expSend("/api/exp/rev", "rev=" + encodeURIComponent(document.getElementById("expRevIn").value));
 });
 document.getElementById("btnExpSetRest").addEventListener("click", function () { expSend("/api/exp/setrest", ""); });
+document.getElementById("btnExpSpeedSave").addEventListener("click", function () {
+  expSend("/api/exp/speed", "speed=" + encodeURIComponent(document.getElementById("expSpeedIn").value) +
+    "&accel=" + encodeURIComponent(document.getElementById("expAccelIn").value));
+});
 document.getElementById("btnExpOne").addEventListener("click", function () { expSend("/api/exp/slots", "n=1"); });
 document.getElementById("btnExpEight").addEventListener("click", function () { expSend("/api/exp/slots", "n=8"); });
 document.getElementById("btnExpSteps").addEventListener("click", function () {
@@ -1695,6 +1855,7 @@ String statusJson() {
                                  : "시간을 확인하는 중...";
   doc["timeValid"] = timeOK();
   doc["demoClock"] = demoClock;
+  doc["demoSession"] = demoSession;
   doc["medName"] = medName;
   doc["pattern"] = pattern;
   doc["startDate"] = startDate;
@@ -1704,6 +1865,13 @@ String statusJson() {
   doc["soundOn"] = soundOn;
   doc["volume"] = volumeLevel;
   doc["alertSlot"] = (alertSlot >= 0 && !alertSnoozed) ? (alertSlot + 1) : 0;
+  // 시연 알림이면 안먹음 처리까지 남은 초 (칸으로 가는 중이면 -1, 시연이 아니면 0)
+  if (demoAlert && alertSlot >= 0) {
+    if (motorBusy() || currentSlot != alertSlot) doc["demoLeft"] = -1;
+    else doc["demoLeft"] = 0;  // 시연은 자동으로 넘어가지 않는다 (버튼으로만)
+  } else {
+    doc["demoLeft"] = 0;
+  }
   doc["homingFailed"] = homingFailed;
   doc["mp3Checked"] = mp3Checked;
   doc["mp3Error"] = mp3Error;
@@ -1778,7 +1946,9 @@ String statusJson() {
 }
 
 void handleRoot() {
-  server.send(200, "text/html; charset=utf-8", PAGE_HTML);
+  // send()는 페이지 전체(약 66KB)를 메모리에 한 번 더 복사한다. 메모리가 모자라면 빈 화면이 된다.
+  // send_P()는 복사 없이 플래시에서 바로 보낸다.
+  server.send_P(200, "text/html; charset=utf-8", PAGE_HTML);
 }
 
 void handleStatus() {
@@ -1823,6 +1993,7 @@ void handleRegister() {
   time1Min = t1;
   time2Min = t2 < 0 ? 19 * 60 : t2;
   applyCourse();
+  demoSession = false;  // 실제로 등록하면 시연 모드는 끈다
   saveSettings();
   goHide();  // 지금 칸에 새 약이 채워졌으면 가장 가까운 빈칸으로 숨긴다
   server.send(200, "text/plain", "ok");
@@ -1836,6 +2007,10 @@ void handleTaken() {
                 currentSlot == slot && !motorBusy();
   if (slot != alertSlot && !lateOk) {
     server.send(400, "text/plain", "지금 수령구에 와 있는 칸이 아니에요");
+    return;
+  }
+  if (demoSession && (motorBusy() || currentSlot != slot)) {  // 시연: 약 칸에 도착한 뒤에만
+    server.send(200, "text/plain", "약 칸으로 가는 중이에요. 도착하면 눌러 주세요");
     return;
   }
   markTaken(slot);
@@ -1912,6 +2087,7 @@ void handleWarp() {
     String today = todayStr();
     startDate = today;
     applyCourse();
+    demoSession = false;  // 시간 조절 시연은 자동 알림을 쓴다
     eventCount = 0;
     // 오늘 첫 약 1분 전으로 시계를 맞춘다
     struct tm t = {0};
@@ -2023,6 +2199,22 @@ void handleExpRev() {
   server.send(200, "text/plain", "저장했어요: 한 바퀴 " + String(stepsRev) + "걸음 (칸별 " + parts + ")");
 }
 
+// 회전 속도 저장: speed(걸음/초) 1~1000, accel(걸음/초²) 1~5000. 기기에 저장돼서 다시 켜도 유지된다.
+void handleExpSpeed() {
+  if (motorBusy()) { server.send(200, "text/plain", "모터가 도는 중이에요. 먼저 멈춰 주세요"); return; }
+  float sp = server.arg("speed").toFloat();
+  float ac = server.arg("accel").toFloat();
+  if (sp < 1 || sp > 1000) { server.send(400, "text/plain", "속도는 1 ~ 1000 사이로 넣어 주세요"); return; }
+  if (ac < 1 || ac > 5000) { server.send(400, "text/plain", "가속은 1 ~ 5000 사이로 넣어 주세요"); return; }
+  motorSpeed = sp;
+  motorAccel = ac;
+  stepper.setMaxSpeed(motorSpeed);
+  stepper.setAcceleration(motorAccel);
+  saveSettings();
+  Serial.printf("[EXP] speed=%.1f accel=%.1f\n", motorSpeed, motorAccel);
+  server.send(200, "text/plain", "저장했어요: 속도 " + String(motorSpeed, 0) + ", 가속 " + String(motorAccel, 0));
+}
+
 // 손으로 1번 빈칸에 맞춘 뒤 누른다: 지금 위치를 1번 칸으로 정한다
 void handleExpSetRest() {
   if (motorBusy()) { server.send(200, "text/plain", "모터가 도는 중이에요. 먼저 멈춰 주세요"); return; }
@@ -2052,6 +2244,8 @@ void handleExpStatus() {
   doc["speed"] = stepper.speed();
   doc["slot"] = currentSlot + 1;  // 0 = 모름
   doc["stepsRev"] = stepsRev;
+  doc["mSpeed"] = motorSpeed;
+  doc["mAccel"] = motorAccel;
   doc["slotsLeft"] = slotsToGo + (slotMoving ? 1 : 0);
   doc["uptime"] = millis() / 1000;
   String out;
@@ -2153,25 +2347,70 @@ void handleWifi() {
   ESP.restart();
 }
 
-void handleDemo() {
-  if (alertSlot >= 0) {
-    server.send(200, "text/plain", "already alerting");
-    return;
-  }
-  if (motorBusy()) {
-    // 모터가 도는 중에 시연을 시작하면 회전 명령이 무시돼 소리만 나므로, 끝난 뒤 다시 누르게 한다
-    server.send(200, "text/plain", "busy");
-    return;
-  }
+// 시연 알림 시작: 다음 약 칸으로 돌리고, 도착하면 소리. 결과 코드를 돌려준다.
+String startDemoAlert() {
+  if (alertSlot >= 0) return "already alerting";
+  // 모터가 도는 중에 시작하면 회전 명령이 무시돼 소리만 나므로, 끝난 뒤 다시 하게 한다
+  if (motorBusy()) return "busy";
+  if (currentSlot < 0) return "slot unknown";
   time_t nowEp = timeOK() ? time(nullptr) : 0;
   int next = nextDoseIndex(nowEp);
-  int slot = next >= 0 ? next : DOSE_POS[0];  // 등록된 약이 없으면 첫 약 칸(2번)으로
-  rotateToSlot(slot);
-  alertSlot = slot;
+  if (next < 0) return "no dose";  // 기록(먹음/안먹음)을 남기려면 등록된 약이 있어야 한다
+  rotateToSlot(next);
+  alertSlot = next;
   demoAlert = true;  // checkAlerts가 이 알림을 끄지 않는다
+  demoAlertMs = millis();
   alertSnoozed = false;
   lastRemindMs = millis();
   pendingSound = true;  // 칸에 도착한 뒤 loop()에서 소리를 낸다
+  Serial.printf("Demo alert: slot %d\n", next + 1);
+  return "ok";
+}
+
+void handleDemo() {
+  server.send(200, "text/plain", startDemoAlert());
+}
+
+// ---------- 시연 탭 ----------
+// 시연 시작: 오늘 날짜로 약 6회를 자동 등록만 한다 (지금 시각 1분 뒤부터 10분 간격). 모터는 안 움직인다.
+// 시연은 사람이 버튼을 누를 때만 진행한다 (자동으로 다음 칸으로 넘어가지 않는다):
+//   시간이 됨 → 다음 약 칸으로 (한 칸씩) + 소리
+//   먹었어요 / 안 먹고 넘기기 → 기록하고 가장 가까운 빈칸으로 (한 칸씩) 가서 멈춘다
+// 시연 중에는 시간이 돼도 자동 알림을 하지 않는다.
+void handleDemoStart() {
+  if (!timeOK()) { server.send(400, "text/plain", "시간을 몰라요. 페이지를 새로고침해 주세요"); return; }
+  if (medName == "") medName = "시연용 약";
+  String today = todayStr();
+  startDate = today;
+  applyCourse();  // 기록·알림 초기화
+  eventCount = 0;
+  int base = nowMinutes() + 1;
+  if (base + 10 * (DOSE_COUNT - 1) > 23 * 60 + 59) base = 23 * 60 + 59 - 10 * (DOSE_COUNT - 1);
+  for (int k = 0; k < DOSE_COUNT; k++) {
+    int p = DOSE_POS[k];
+    doses[p].date = today;
+    doses[p].minutes = base + 10 * k;
+  }
+  demoSession = true;
+  demoClock = false;
+  saveSettings();
+  Serial.println("Demo start: 6 doses registered for today (no move)");
+  server.send(200, "text/plain", "ok");
+}
+
+// 시연: 알림 중인 칸을 안먹음으로 기록하고 가장 가까운 빈칸으로 가서 멈춘다
+void handleDemoMiss() {
+  if (alertSlot < 0) { server.send(200, "text/plain", "먼저 시간이 됨을 눌러 주세요"); return; }
+  if (motorBusy() || currentSlot != alertSlot) { server.send(200, "text/plain", "busy"); return; }
+  markMissedAndHide();
+  server.send(200, "text/plain", "ok");
+}
+
+// 시연 끝내기: 시간이 되면 자동으로 알리는 원래 동작으로 돌아간다
+void handleDemoEnd() {
+  demoSession = false;
+  demoClock = false;
+  saveSettings();
   server.send(200, "text/plain", "ok");
 }
 
@@ -2192,12 +2431,13 @@ void setup() {
   pinMode(PIN_BTN_SNOOZE, INPUT_PULLUP);
 
   stepper.setPinsInverted(DIR_INVERT, false, false);  // 회전 방향이 반대면 DIR_INVERT만 바꾼다
-  stepper.setMaxSpeed(MOTOR_MAX_SPEED);
-  stepper.setAcceleration(MOTOR_ACCEL);
   stepper.setCurrentPosition(0);
 
   // MP3 모듈은 IO_2 버튼 방식이라 초기화할 것이 없다 (시리얼 통신 안 씀)
   loadSettings();
+  // 회전 속도·가속은 실험 탭에서 바꿔 저장한 값을 쓴다 (없으면 MOTOR_MAX_SPEED / MOTOR_ACCEL)
+  stepper.setMaxSpeed(motorSpeed);
+  stepper.setAcceleration(motorAccel);
 
   // 와이파이: AP는 항상 켠다. 저장된 집 와이파이가 있으면 5초까지만 붙어본다.
   // 안 되면 STA를 끊어서 AP가 흔들리지 않게 한다. 전시장 기본은 AP만.
@@ -2242,6 +2482,9 @@ void setup() {
   server.on("/api/time", HTTP_POST, handleTime);
   server.on("/api/wifi", HTTP_POST, handleWifi);
   server.on("/api/demo", HTTP_POST, handleDemo);
+  server.on("/api/demo/start", HTTP_POST, handleDemoStart);
+  server.on("/api/demo/miss", HTTP_POST, handleDemoMiss);
+  server.on("/api/demo/end", HTTP_POST, handleDemoEnd);
   server.on("/api/hide", HTTP_POST, handleHide);
   server.on("/api/warp", HTTP_POST, handleWarp);
   server.on("/api/exp/run", HTTP_POST, handleExpRun);
@@ -2252,6 +2495,7 @@ void setup() {
   server.on("/api/exp/slots", HTTP_POST, handleExpSlots);
   server.on("/api/exp/rev", HTTP_POST, handleExpRev);
   server.on("/api/exp/setrest", HTTP_POST, handleExpSetRest);
+  server.on("/api/exp/speed", HTTP_POST, handleExpSpeed);
   server.on("/api/exp/status", handleExpStatus);
   server.begin();
   Serial.println("Web server started");
@@ -2278,9 +2522,10 @@ void loop() {
     startOneSlot();
   }
 
-  // 멈춰 있으면 A4988을 끈다 (EN HIGH). 잡음이 들어와도 모터가 혼자 돌지 않게.
-  // 회전 명령은 EN을 LOW로 켠 뒤 걸음을 예약하므로, 도는 동안(칸 사이 쉬는 시간 포함)에는 켜져 있다.
-  if (!motorBusy()) digitalWrite(PIN_ENABLE, HIGH);
+  // 걸음을 보내고 있지 않으면 A4988을 끈다 (EN HIGH). 잡음이 들어와도 모터가 혼자 돌지 않게.
+  // 칸 사이 쉬는 시간에도 끈다 (손으로 한 칸씩 4초 간격으로 눌렀을 때 정확했던 방식과 같게).
+  // 회전 명령은 EN을 LOW로 켠 뒤 걸음을 예약하므로, 실제로 도는 동안에만 켜져 있다.
+  if (!stepper.isRunning()) digitalWrite(PIN_ENABLE, HIGH);
 
   // 목표 칸까지 다 왔으면 도착 처리
   if (!motorBusy() && targetSlot >= 0) {
@@ -2292,6 +2537,7 @@ void loop() {
       if (alertSlot >= 0 && currentSlot == alertSlot) {
         playReminder();
         lastRemindMs = millis();
+        if (demoAlert) demoAlertMs = millis();  // 시연 30초는 칸에 도착한 뒤부터 센다
       }
     }
     // 회전 중이라 빈칸으로 못 숨겼으면 지금 숨긴다
@@ -2309,15 +2555,16 @@ void loop() {
   }
 
   // 물리 버튼: 먹었어요 확인 (알림 중인 칸) — delay 없이 millis 디바운스
+  // 2026-12-13: 택트 스위치가 연결돼 있지 않아서 읽지 않는다 (USE_HW_BUTTONS 0). 연결하면 1로.
   static unsigned long lastOkMs = 0;
-  if (digitalRead(PIN_BTN_OK) == LOW && millis() - lastOkMs > 300) {
+  if (USE_HW_BUTTONS && digitalRead(PIN_BTN_OK) == LOW && millis() - lastOkMs > 300) {
     lastOkMs = millis();
     if (alertSlot >= 0) markTaken(alertSlot);
   }
 
   // 물리 버튼: 10분 뒤 다시 알림
   static unsigned long lastSnzMs = 0;
-  if (digitalRead(PIN_BTN_SNOOZE) == LOW && millis() - lastSnzMs > 300) {
+  if (USE_HW_BUTTONS && digitalRead(PIN_BTN_SNOOZE) == LOW && millis() - lastSnzMs > 300) {
     lastSnzMs = millis();
     if (alertSlot >= 0) {
       alertSnoozed = true;
