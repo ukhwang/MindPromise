@@ -1,0 +1,706 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>마음약속</title>
+<!--
+  마음약속 미리보기 (mock)
+  - ESP32에 들어갈 실제 페이지와 같은 구조의 파일 1개. 외부 CDN·폰트·라이브러리 없음.
+  - fetch('/api/*')는 이 파일 안의 mockApi가 가로챈다. ESP32에서는 이 부분을 빼고
+    진짜 /api/* 로 연결하면 된다. main.cpp의 statusJson 모양을 기준으로 만들었다.
+  - 부저·LED는 설계에서 뺐으니 화면에 부저·LED 관련 내용은 없다. 소리는 MP3+스피커만.
+-->
+<style>
+  * { box-sizing: border-box; }
+  :root {
+    --accent: #2563eb; --accent-dark: #1d4ed8;
+    --green: #15803d; --amber: #b45309; --red: #dc2626;
+    --bg: #f6f6f4; --card: #ffffff; --text: #1a1a1a; --muted: #6b7280;
+    --border: #e5e7eb; --soft: #f0f0ee;
+  }
+  html { -webkit-text-size-adjust: 100%; }
+  body {
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans KR", sans-serif;
+    margin: 0; padding: 0; background: var(--bg); color: var(--text);
+    font-size: 18px; line-height: 1.55;
+  }
+  .wrap { max-width: 480px; margin: 0 auto; padding: 20px 18px 110px; }
+  header { padding: 8px 4px 4px; }
+  header h1 { font-size: 30px; margin: 0; letter-spacing: -0.5px; }
+  header .sub { color: var(--muted); font-size: 16px; margin-top: 2px; }
+  .card {
+    background: var(--card); border: 1px solid var(--border); border-radius: 18px;
+    padding: 20px; margin-top: 16px;
+  }
+  .card h2 { font-size: 20px; margin: 0 0 6px; }
+  .card .hint { color: var(--muted); font-size: 15px; margin: 0 0 10px; }
+  .big { font-size: 24px; font-weight: 700; line-height: 1.35; }
+  .huge { font-size: 44px; font-weight: 800; line-height: 1.1; letter-spacing: -1px; }
+  .muted { color: var(--muted); }
+  .accent { color: var(--accent); }
+  .row { display: flex; align-items: center; gap: 10px; }
+  .row.between { justify-content: space-between; }
+  .btn {
+    display: inline-block; width: 100%; min-height: 56px; border: none; border-radius: 14px;
+    background: var(--accent); color: #fff; font-size: 19px; font-weight: 700;
+    padding: 14px 18px; cursor: pointer; text-align: center; margin-top: 10px;
+  }
+  .btn:active { background: var(--accent-dark); }
+  .btn.green { background: var(--green); }
+  .btn.gray { background: #e5e7eb; color: var(--text); }
+  .btn.small { width: auto; min-height: 48px; font-size: 17px; padding: 10px 16px; margin-top: 0; }
+  .btn:disabled { opacity: .45; }
+  .chip {
+    display: inline-block; font-size: 15px; font-weight: 700; padding: 4px 12px;
+    border-radius: 999px; white-space: nowrap;
+  }
+  .chip.taken { background: #dcfce7; color: var(--green); }
+  .chip.next { background: #dbeafe; color: var(--accent); }
+  .chip.plan { background: var(--soft); color: var(--muted); }
+  .chip.missed { background: #fee2e2; color: var(--red); }
+  .chip.rest { background: var(--soft); color: var(--muted); border: 1px dashed #c4c4c0; }
+  .alert {
+    background: #fff7ed; border: 2px solid #fdba74; border-radius: 18px;
+    padding: 20px; margin-top: 16px;
+  }
+  .alert h2 { font-size: 22px; margin: 0 0 4px; color: #9a3412; }
+  .dial { position: relative; width: 220px; height: 220px; margin: 14px auto 4px; }
+  .dial .dot {
+    position: absolute; width: 52px; height: 52px; margin: -26px 0 0 -26px;
+    border-radius: 50%; background: #fff; border: 2px solid #d4d4d0;
+    display: flex; align-items: center; justify-content: center;
+    font-size: 20px; font-weight: 700;
+  }
+  .dial .dot.cur { background: var(--accent); border-color: var(--accent); color: #fff; }
+  .dial .dot.taken { background: #dcfce7; border-color: var(--green); color: var(--green); }
+  .dial .dot.rest { border-style: dashed; color: var(--muted); background: var(--soft); }
+  .dial .dot.next { border-color: var(--accent); color: var(--accent); box-shadow: 0 0 0 3px #dbeafe; }
+  .dial .dot.cur { color: #fff; }
+  .dial .center {
+    position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%);
+    text-align: center; font-size: 15px; color: var(--muted); line-height: 1.4;
+  }
+  .dial .center b { display: block; font-size: 19px; color: var(--text); }
+  .legend { display: flex; flex-wrap: wrap; gap: 6px 14px; justify-content: center; font-size: 15px; color: var(--muted); margin-top: 6px; }
+  .legend i { display: inline-block; width: 12px; height: 12px; border-radius: 50%; margin-right: 4px; vertical-align: -1px; }
+  .slotrow { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; padding: 16px 0; border-top: 1px solid var(--border); }
+  .slotrow:first-of-type { border-top: none; }
+  .num {
+    width: 52px; height: 52px; flex: 0 0 52px; border-radius: 50%;
+    background: var(--soft); display: flex; align-items: center; justify-content: center;
+    font-size: 20px; font-weight: 800;
+  }
+  .num.cur { background: var(--accent); color: #fff; }
+  .num.rest { border: 2px dashed #c4c4c0; color: var(--muted); background: #fff; }
+  .slotrow .info { flex: 1; min-width: 0; }
+  .slotrow .info .t { font-size: 18px; font-weight: 700; }
+  .slotrow .info .s { font-size: 15px; color: var(--muted); }
+  .pattern {
+    display: block; width: 100%; text-align: left; background: #fff;
+    border: 2px solid var(--border); border-radius: 16px; padding: 16px 18px;
+    margin-top: 10px; cursor: pointer; font-size: 18px; color: var(--text);
+  }
+  .pattern.sel { border-color: var(--accent); background: #eff6ff; }
+  .pattern b { font-size: 20px; display: block; }
+  .pattern span { color: var(--muted); font-size: 15px; }
+  label.f { display: block; font-size: 16px; font-weight: 700; margin: 16px 0 6px; }
+  input[type=text], input[type=date], input[type=time], input[type=password] {
+    width: 100%; font-size: 19px; padding: 13px 14px; border: 1.5px solid var(--border);
+    border-radius: 12px; background: #fff; color: var(--text);
+  }
+  input[type=range] { width: 100%; height: 32px; accent-color: var(--accent); }
+  .tpl { display: inline-block; border: 1.5px solid var(--border); background: #fff; border-radius: 999px;
+    padding: 8px 16px; font-size: 16px; margin: 4px 6px 0 0; cursor: pointer; }
+  .tpl.sel { border-color: var(--accent); color: var(--accent); font-weight: 700; }
+  .switch { display: flex; align-items: center; justify-content: space-between; padding: 6px 0; font-size: 19px; font-weight: 700; }
+  .switch input { width: 28px; height: 28px; accent-color: var(--accent); }
+  .notice { background: #fffbeb; border: 1px solid #fde68a; border-radius: 14px; padding: 14px 16px; font-size: 15px; line-height: 1.5; margin-top: 16px; }
+  .msgs { margin-top: 14px; display: flex; flex-direction: column; gap: 10px; }
+  .msg { max-width: 86%; padding: 13px 16px; border-radius: 18px; font-size: 17px; line-height: 1.5; }
+  .msg.ai { background: #fff; border: 1px solid var(--border); border-bottom-left-radius: 6px; align-self: flex-start; }
+  .msg.me { background: var(--accent); color: #fff; border-bottom-right-radius: 6px; align-self: flex-end; }
+  .msg .ts { display: block; font-size: 12px; opacity: .65; margin-top: 6px; }
+  .quick { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
+  .quick button { border: 1.5px solid var(--border); background: #fff; border-radius: 999px;
+    padding: 9px 15px; font-size: 16px; cursor: pointer; color: var(--text); }
+  .chatbar { display: flex; gap: 8px; margin-top: 14px; }
+  .chatbar input { flex: 1; margin: 0; }
+  .chatbar button { width: 64px; min-height: 56px; margin-top: 0; padding: 0; }
+  .toast {
+    position: fixed; left: 50%; bottom: 92px; transform: translateX(-50%);
+    background: #111827; color: #fff; padding: 12px 20px; border-radius: 999px;
+    font-size: 17px; display: none; z-index: 50; white-space: nowrap;
+  }
+  nav {
+    position: fixed; left: 0; right: 0; bottom: 0; background: #fff;
+    border-top: 1px solid var(--border); display: flex; z-index: 40;
+  }
+  nav button {
+    flex: 1; border: none; background: none; padding: 12px 0 14px;
+    font-size: 15px; font-weight: 700; color: var(--muted); cursor: pointer;
+  }
+  nav button.on { color: var(--accent); }
+  nav button .ic { display: block; font-size: 22px; line-height: 1.2; }
+  .tab { display: none; }
+  .tab.on { display: block; }
+  .kv { display: flex; justify-content: space-between; padding: 10px 0; border-top: 1px solid var(--border); font-size: 17px; }
+  .kv:first-of-type { border-top: none; }
+  .kv b { font-weight: 700; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <h1>마음약속</h1>
+    <div class="sub" id="todayLine">2026년 12월 10일 목요일 · 지금 16:20</div>
+  </header>
+
+  <!-- ============ 1. 상태 ============ -->
+  <section class="tab on" id="tab-status">
+    <div class="alert" id="alertBox" style="display:none">
+      <h2 id="alertTitle">3번 칸 약 먹을 시간이에요</h2>
+      <p style="margin:0 0 6px">스피커로 소리가 나요. 먹고 나서 아래 버튼을 눌러 주세요.</p>
+      <button class="btn green" id="btnTakenAlert">먹었어요</button>
+      <button class="btn gray" id="btnSnooze">10분 뒤에 다시 알리기</button>
+    </div>
+
+    <div class="card">
+      <h2>지금 약통</h2>
+      <div class="huge"><span id="curSlot">7</span>번 칸</div>
+      <div class="big" id="curSlotDesc" style="font-size:20px">쉬는 칸에 있어요</div>
+      <p class="hint">먹는 시간이 아닐 때는 빈 칸(쉬는 칸)에 멈춰 있어요. 약이 안 보여서 실수로 먹는 일이 없어요.</p>
+      <div class="dial" id="dial"><div class="center"><b id="dialCenter">7번</b><span id="dialCenterSub">쉬는 칸</span></div></div>
+      <div class="legend">
+        <span><i style="background:#2563eb"></i>지금 여기</span>
+        <span><i style="background:#15803d"></i>먹었어요</span>
+        <span><i style="background:#fff;border:2px solid #2563eb"></i>다음 약</span>
+        <span><i style="background:#f0f0ee;border:1px dashed #c4c4c0"></i>쉬는 칸</span>
+      </div>
+      <p class="hint" style="text-align:center;margin-top:10px">통 번호는 1번(위쪽 입구)부터 시계방향으로 8번이에요.</p>
+    </div>
+
+    <div class="card">
+      <h2>다음 약</h2>
+      <div class="big" id="nextDose">3번 칸 · 내일(12/11 금) 09:00</div>
+      <p class="hint" id="nextMed">비타민D 1알</p>
+      <div class="kv"><span>오늘 먹었는지</span><b id="todayTaken" style="color:var(--green)">먹었어요 (2번 칸, 09:05)</b></div>
+      <div class="kv"><span>이번 약통</span><b>하루 1알 × 6일 (12/09 ~ 12/14)</b></div>
+      <div class="kv"><span>남은 약</span><b>4번 남았어요</b></div>
+    </div>
+
+    <div class="card">
+      <h2>바로 하기</h2>
+      <button class="btn green" id="btnDemo">시연하기 (다음 칸으로 돌리고 소리 내기)</button>
+      <button class="btn gray" id="btnRotateRest">쉬는 칸(7번)으로 돌리기</button>
+      <p class="hint">수동으로 돌리고 싶으면 시간표 탭에서 칸을 눌러 주세요.</p>
+    </div>
+  </section>
+
+  <!-- ============ 2. 약 등록 ============ -->
+  <section class="tab" id="tab-register">
+    <div class="card">
+      <h2>약 등록하기</h2>
+      <p class="hint">한 번 등록하면 정해진 날짜·시간에 알아서 알려줘요. 같은 약을 오래 먹는 경우에 맞게 만들었어요.</p>
+      <label class="f">약 이름</label>
+      <input type="text" id="medName" value="비타민D" placeholder="예: 비타민D">
+      <div style="margin-top:6px">
+        <span class="tpl sel" data-med="비타민D">비타민D</span>
+        <span class="tpl" data-med="오메가3">오메가3</span>
+        <span class="tpl" data-med="유산균">유산균</span>
+        <span class="tpl" data-med="혈압약">혈압약</span>
+      </div>
+      <label class="f">얼마나 먹을까요?</label>
+      <button class="pattern sel" id="pat1" type="button"><b>하루 1알 × 6일</b><span>6칸을 쓰고, 7·8번은 쉬는 칸으로 비워둬요</span></button>
+      <button class="pattern" id="pat2" type="button"><b>하루 2알 × 3일</b><span>6칸을 쓰고, 7·8번은 쉬는 칸으로 비워둬요</span></button>
+      <label class="f">첫날</label>
+      <input type="date" id="startDate" value="2026-12-10">
+      <label class="f">먹는 시간</label>
+      <div class="row">
+        <input type="time" id="time1" value="09:00" style="flex:1">
+        <input type="time" id="time2" value="19:00" style="flex:1;display:none">
+      </div>
+      <p class="hint" id="time2Hint" style="display:none">하루 2알이면 아침·저녁 시간을 정해 주세요.</p>
+    </div>
+
+    <div class="card">
+      <h2>이렇게 채워져요</h2>
+      <div id="previewList"></div>
+      <p class="hint">7번·8번 칸은 비워둬요. 먹는 시간이 아닐 때는 7번(쉬는 칸)에 멈춰 있어요.</p>
+      <button class="btn" id="btnSaveMed">저장하기</button>
+    </div>
+  </section>
+
+  <!-- ============ 3. 시간표 ============ -->
+  <section class="tab" id="tab-schedule">
+    <div class="card">
+      <h2>8칸 시간표</h2>
+      <p class="hint" id="scheduleSub">비타민D · 하루 1알 × 6일 (12/09 ~ 12/14)</p>
+      <div id="scheduleList"></div>
+    </div>
+    <div class="card">
+      <h2>지난 기록</h2>
+      <div class="kv"><span>12/09 (화) 09:00 · 1번 칸</span><b style="color:var(--red)">놓쳤어요</b></div>
+      <div class="kv"><span>12/10 (목) 09:05 · 2번 칸</span><b style="color:var(--green)">먹었어요</b></div>
+      <p class="hint">기록은 약통 안에 저장돼요. 전원을 껐다 켜도 남아 있어요.</p>
+    </div>
+  </section>
+
+  <!-- ============ 4. AI 채팅 ============ -->
+  <section class="tab" id="tab-chat">
+    <div class="notice">
+      <b>AI는 기록에 있는 내용으로만 대답해요.</b><br>
+      약을 먹어도 되는지, 끊어도 되는지, 두 배로 먹어도 되는지는 말하지 않아요. 그런 건 약사나 의사에게 물어보세요.<br>
+      채팅은 폰 인터넷이 될 때만 돼요.
+    </div>
+    <div class="msgs" id="msgs"></div>
+    <div class="quick" id="quick"></div>
+    <div class="chatbar">
+      <input type="text" id="chatInput" placeholder="예: 오늘 약 먹었어?" autocomplete="off">
+      <button class="btn" id="btnSend" type="button">보내기</button>
+    </div>
+    <p class="hint" style="text-align:center">나중에 마이크가 붙으면 말로 물어볼 수 있어요.</p>
+  </section>
+
+  <!-- ============ 5. 설정 ============ -->
+  <section class="tab" id="tab-settings">
+    <div class="card">
+      <h2>소리</h2>
+      <p class="hint">소리는 스피커로 나요. (MP3 모듈 + 스피커)</p>
+      <div class="switch"><span>소리 켜기</span><input type="checkbox" id="soundOn" checked></div>
+      <label class="f">소리 크기 <span id="volVal">20</span> / 30</label>
+      <input type="range" id="vol" min="0" max="30" value="20">
+      <button class="btn" id="btnSaveSound">소리 저장</button>
+      <button class="btn gray" id="btnTestSound">소리 테스트</button>
+    </div>
+
+    <div class="card">
+      <h2>시간 맞추기</h2>
+      <p class="hint">시간이 틀리면 알림도 틀리게 울려요.</p>
+      <button class="btn" id="btnSync">와이파이로 시간 받아오기</button>
+      <label class="f">직접 시간 맞추기</label>
+      <div class="row">
+        <input type="time" id="manualTime" style="flex:1">
+        <button class="btn small" id="btnManual" type="button">맞추기</button>
+      </div>
+      <p class="hint" id="timeMsg"></p>
+    </div>
+
+    <div class="card">
+      <h2>와이파이 설정</h2>
+      <p class="hint">집 와이파이를 저장하면 시간도 자동으로 맞아요. 안 되면 마음약속 와이파이가 그대로 켜져 있어요.</p>
+      <label class="f">와이파이 이름</label>
+      <input type="text" id="ssid" placeholder="예: 우리집 와이파이">
+      <label class="f">와이파이 비밀번호</label>
+      <input type="password" id="wpass" placeholder="비밀번호">
+      <button class="btn" id="btnSaveWifi">와이파이 저장하고 다시 시작</button>
+    </div>
+
+    <div class="card">
+      <h2>기기 정보</h2>
+      <div class="kv"><span>기기</span><b>ESP32 약통</b></div>
+      <div class="kv"><span>와이파이 이름</span><b>MindPromise</b></div>
+      <div class="kv"><span>주소</span><b>192.168.4.1</b></div>
+      <div class="kv"><span>소리</span><b>MP3 + 스피커</b></div>
+    </div>
+  </section>
+</div>
+
+<nav>
+  <button data-tab="status" class="on"><span class="ic">●</span>상태</button>
+  <button data-tab="register"><span class="ic">＋</span>약 등록</button>
+  <button data-tab="schedule"><span class="ic">▦</span>시간표</button>
+  <button data-tab="chat"><span class="ic">◯</span>채팅</button>
+  <button data-tab="settings"><span class="ic">⚙</span>설정</button>
+</nav>
+<div class="toast" id="toast"></div>
+<script>
+// ---------- mock DB: main.cpp statusJson 모양을 기준으로, 날짜+시간을 더한 새 모델 ----------
+// 오늘이 2026-12-10(목) 16:20이라고 가정한다. 1번 칸은 어제 놓쳤고, 2번 칸은 오늘 먹었다.
+const MOCK_NOW = "2026-12-10 16:20";
+const DB = {
+  medName: "비타민D",
+  pattern: "1x6",            // "1x6" = 하루 1알 x 6일, "2x3" = 하루 2알 x 3일
+  startDate: "2026-12-09",
+  currentSlot: 7,            // 지금 약통이 가리키는 칸 (1~8). 먹는 시간이 아니면 7번(쉬는 칸)
+  soundOn: true,
+  volume: 20,
+  alertSlot: null,
+  slots: [
+    { n: 1, date: "12/09 (화)", time: "09:00", state: "missed", takenAt: null },
+    { n: 2, date: "12/10 (목)", time: "09:00", state: "taken", takenAt: "09:05" },
+    { n: 3, date: "12/11 (금)", time: "09:00", state: "next" },
+    { n: 4, date: "12/12 (토)", time: "09:00", state: "planned" },
+    { n: 5, date: "12/13 (일)", time: "09:00", state: "planned" },
+    { n: 6, date: "12/14 (월)", time: "09:00", state: "planned" },
+    { n: 7, date: "", time: "", state: "rest" },
+    { n: 8, date: "", time: "", state: "rest" }
+  ]
+};
+const WEEKDAY = ["일", "월", "화", "수", "목", "금", "토"];
+function fmtDate(d) {
+  return (d.getMonth() + 1) + "/" + String(d.getDate()).padStart(2, "0") + " (" + WEEKDAY[d.getDay()] + ")";
+}
+function chipFor(s) {
+  if (s.state === "taken") return '<span class="chip taken">먹었어요</span>';
+  if (s.state === "next") return '<span class="chip next">다음 약</span>';
+  if (s.state === "missed") return '<span class="chip missed">놓쳤어요</span>';
+  if (s.state === "rest") return '<span class="chip rest">쉬는 칸</span>';
+  return '<span class="chip plan">예정</span>';
+}
+
+// ---------- mock API: fetch('/api/*')를 가로챈다. ESP32에서는 이 블록을 통째로 지운다 ----------
+// main.cpp의 /api/status, /api/slot, /api/taken, /api/rotate, /api/sound,
+// /api/test-sound, /api/sync, /api/manual-time, /api/wifi, /api/demo 와 같은 이름·모양이다.
+function mockApi(url, opts) {
+  const body = new URLSearchParams((opts && opts.body) || "");
+  return new Promise(function (resolve) {
+    setTimeout(function () {
+      let data = { ok: true };
+      if (url === "/api/status") {
+        const next = DB.slots.find(function (s) { return s.state === "next"; });
+        data = {
+          now: "16:20",
+          nextText: next ? (next.n + "번 칸 " + next.date + " " + next.time) : "없음",
+          alertText: DB.alertSlot ? (DB.alertSlot + "번 칸 약 먹을 시간이에요!") : "",
+          soundOn: DB.soundOn, volume: DB.volume,
+          currentSlot: DB.currentSlot - 1, homingFailed: false,
+          slots: DB.slots.map(function (s) {
+            return { time: s.time || "", taken: s.state === "taken" };
+          })
+        };
+      }
+      if (url === "/api/taken") {
+        const n = parseInt(body.get("slot"), 10) + 1;
+        const s = DB.slots[n - 1];
+        if (s) { s.state = "taken"; s.takenAt = "16:20"; }
+        DB.alertSlot = null; DB.currentSlot = 7;
+      }
+      if (url === "/api/rotate") {
+        DB.currentSlot = parseInt(body.get("slot"), 10) + 1;
+      }
+      if (url === "/api/demo") {
+        const next = DB.slots.find(function (s) { return s.state === "next"; });
+        if (next) { DB.alertSlot = next.n; DB.currentSlot = next.n; }
+      }
+      if (url === "/api/sound") {
+        DB.soundOn = body.get("on") === "1";
+        DB.volume = parseInt(body.get("volume"), 10) || 0;
+      }
+      resolve({
+        json: function () { return Promise.resolve(data); },
+        text: function () { return Promise.resolve("ok"); }
+      });
+    }, 150);
+  });
+}
+const realFetch = window.fetch.bind(window);
+window.fetch = function (url, opts) {
+  if (typeof url === "string" && url.indexOf("/api/") === 0) return mockApi(url, opts);
+  return realFetch(url, opts);
+};
+function post(path, body) {
+  return fetch(path, { method: "POST", headers: { "Content-Type": "application/x-www-form-urlencoded" }, body: body });
+}
+function toast(msg) {
+  const t = document.getElementById("toast");
+  t.textContent = msg; t.style.display = "block";
+  clearTimeout(t._h);
+  t._h = setTimeout(function () { t.style.display = "none"; }, 2200);
+}
+
+// ---------- 탭 ----------
+function showTab(name) {
+  document.querySelectorAll(".tab").forEach(function (s) { s.classList.toggle("on", s.id === "tab-" + name); });
+  document.querySelectorAll("nav button").forEach(function (b) { b.classList.toggle("on", b.dataset.tab === name); });
+  window.scrollTo(0, 0);
+}
+document.querySelectorAll("nav button").forEach(function (b) {
+  b.addEventListener("click", function () { showTab(b.dataset.tab); });
+});
+
+// ---------- 8칸 원형 그림: 1번이 위쪽 입구, 시계방향으로 8번 ----------
+function renderDial() {
+  const dial = document.getElementById("dial");
+  dial.querySelectorAll(".dot").forEach(function (d) { d.remove(); });
+  DB.slots.forEach(function (s) {
+    const a = (-90 + (s.n - 1) * 45) * Math.PI / 180;
+    const x = 110 + 84 * Math.cos(a), y = 110 + 84 * Math.sin(a);
+    const d = document.createElement("div");
+    d.className = "dot" + (s.n === DB.currentSlot ? " cur" : "") +
+      (s.state === "taken" ? " taken" : "") + (s.state === "next" ? " next" : "") +
+      (s.state === "rest" ? " rest" : "");
+    d.style.left = x + "px"; d.style.top = y + "px";
+    d.textContent = s.n;
+    dial.appendChild(d);
+  });
+  document.getElementById("curSlot").textContent = DB.currentSlot;
+  const cur = DB.slots[DB.currentSlot - 1];
+  document.getElementById("curSlotDesc").textContent =
+    cur.state === "rest" ? "쉬는 칸에 있어요" : (cur.n + "번 칸에 있어요");
+  document.getElementById("dialCenter").textContent = DB.currentSlot + "번";
+  document.getElementById("dialCenterSub").textContent = ({ rest: "쉬는 칸", taken: "먹었어요", next: "다음 약", missed: "놓쳤어요", planned: "예정" })[cur.state] || "";
+  const box = document.getElementById("alertBox");
+  if (DB.alertSlot) {
+    document.getElementById("alertTitle").textContent = DB.alertSlot + "번 칸 약 먹을 시간이에요";
+    box.style.display = "block";
+  } else {
+    box.style.display = "none";
+  }
+}
+
+// ---------- 시간표 ----------
+function renderSchedule() {
+  const el = document.getElementById("scheduleList");
+  el.innerHTML = "";
+  DB.slots.forEach(function (s) {
+    const row = document.createElement("div");
+    row.className = "slotrow";
+    const num = document.createElement("div");
+    num.className = "num" + (s.n === DB.currentSlot ? " cur" : "") + (s.state === "rest" ? " rest" : "");
+    num.textContent = s.n;
+    const info = document.createElement("div");
+    info.className = "info";
+    const t = document.createElement("div");
+    t.className = "t";
+    t.textContent = s.state === "rest" ? "쉬는 칸" : (DB.medName + " 1알");
+    const sub = document.createElement("div");
+    sub.className = "s";
+    sub.textContent = s.state === "rest" ? "비워둠 · 먹는 시간이 아닐 때 여기에 멈춰요"
+      : (s.date + " " + s.time + (s.state === "taken" && s.takenAt ? " · " + s.takenAt + "에 먹었어요" : ""));
+    info.appendChild(t); info.appendChild(sub);
+    row.appendChild(num); row.appendChild(info);
+    const chip = document.createElement("span");
+    chip.innerHTML = chipFor(s);
+    row.appendChild(chip);
+    if (s.state !== "rest") {
+      const act = document.createElement("div");
+      act.style.cssText = "flex-basis:100%;display:flex;gap:8px";
+      const b = document.createElement("button");
+      b.className = "btn small gray"; b.textContent = "이 칸으로 돌리기"; b.style.flex = "1";
+      b.addEventListener("click", function () {
+        post("/api/rotate", "slot=" + (s.n - 1)).then(function () {
+          renderDial(); renderSchedule();
+          toast(s.n + "번 칸으로 돌리는 중이에요");
+        });
+      });
+      act.appendChild(b); row.appendChild(act);
+    }
+    el.appendChild(row);
+  });
+  const st = new Date(DB.startDate + "T00:00:00");
+  const en = new Date(st); en.setDate(en.getDate() + (DB.pattern === "1x6" ? 5 : 2));
+  const mmdd = function (d) { return (d.getMonth() + 1) + "/" + String(d.getDate()).padStart(2, "0"); };
+  document.getElementById("scheduleSub").textContent =
+    DB.medName + " · " + (DB.pattern === "1x6" ? "하루 1알 × 6일" : "하루 2알 × 3일") +
+    " (" + mmdd(st) + " ~ " + mmdd(en) + ")";
+}
+
+// ---------- 약 등록 미리보기 ----------
+function dosePlan() {
+  const start = new Date(document.getElementById("startDate").value + "T00:00:00");
+  const t1 = document.getElementById("time1").value || "09:00";
+  const t2 = document.getElementById("time2").value || "19:00";
+  const plan = [];
+  if (DB.pattern === "1x6") {
+    for (let i = 0; i < 6; i++) {
+      const d = new Date(start); d.setDate(d.getDate() + i);
+      plan.push({ n: i + 1, date: fmtDate(d), time: t1 });
+    }
+  } else {
+    for (let i = 0; i < 3; i++) {
+      const d = new Date(start); d.setDate(d.getDate() + i);
+      plan.push({ n: i * 2 + 1, date: fmtDate(d), time: t1 });
+      plan.push({ n: i * 2 + 2, date: fmtDate(d), time: t2 });
+    }
+  }
+  return plan;
+}
+function renderPreview() {
+  const el = document.getElementById("previewList");
+  el.innerHTML = "";
+  dosePlan().forEach(function (p) {
+    const kv = document.createElement("div");
+    kv.className = "kv";
+    const a = document.createElement("span"); a.textContent = p.n + "번 칸";
+    const b = document.createElement("b"); b.textContent = p.date + " " + p.time;
+    kv.appendChild(a); kv.appendChild(b);
+    el.appendChild(kv);
+  });
+  const rest = document.createElement("div");
+  rest.className = "kv";
+  const a = document.createElement("span"); a.textContent = "7·8번 칸";
+  const b = document.createElement("b"); b.textContent = "쉬는 칸 (비워둠)";
+  rest.appendChild(a); rest.appendChild(b);
+  el.appendChild(rest);
+}
+function setPattern(p) {
+  DB.pattern = p;
+  document.getElementById("pat1").classList.toggle("sel", p === "1x6");
+  document.getElementById("pat2").classList.toggle("sel", p === "2x3");
+  document.getElementById("time2").style.display = p === "2x3" ? "block" : "none";
+  document.getElementById("time2Hint").style.display = p === "2x3" ? "block" : "none";
+  renderPreview();
+}
+document.getElementById("pat1").addEventListener("click", function () { setPattern("1x6"); });
+document.getElementById("pat2").addEventListener("click", function () { setPattern("2x3"); });
+document.querySelectorAll(".tpl").forEach(function (t) {
+  t.addEventListener("click", function () {
+    document.querySelectorAll(".tpl").forEach(function (x) { x.classList.remove("sel"); });
+    t.classList.add("sel");
+    document.getElementById("medName").value = t.dataset.med;
+  });
+});
+["startDate", "time1", "time2"].forEach(function (id) {
+  document.getElementById(id).addEventListener("change", renderPreview);
+});
+document.getElementById("btnSaveMed").addEventListener("click", function () {
+  const name = document.getElementById("medName").value.trim() || "약";
+  DB.medName = name;
+  DB.startDate = document.getElementById("startDate").value;
+  const plan = dosePlan();
+  DB.slots.forEach(function (s, i) {
+    if (s.state === "rest") return;
+    const p = plan[i];
+    s.date = p.date; s.time = p.time;
+    s.state = "planned"; s.takenAt = null;
+  });
+  const next = DB.slots.find(function (s) { return s.state === "planned"; });
+  if (next) next.state = "next";
+  renderSchedule(); renderPreview();
+  document.getElementById("nextDose").textContent =
+    next ? (next.n + "번 칸 · " + next.date + " " + next.time) : "없음";
+  document.getElementById("nextMed").textContent = name + " 1알";
+  toast("저장했어요");
+  showTab("schedule");
+});
+
+// ---------- 상태 탭 동작 ----------
+document.getElementById("btnDemo").addEventListener("click", function () {
+  post("/api/demo", "").then(function () {
+    renderDial();
+    toast("다음 칸으로 돌리고 소리를 내요");
+  });
+});
+document.getElementById("btnTakenAlert").addEventListener("click", function () {
+  const n = DB.alertSlot;
+  post("/api/taken", "slot=" + (n - 1)).then(function () {
+    renderDial(); renderSchedule();
+    toast("먹었다고 기록했어요. 쉬는 칸으로 돌아가요");
+  });
+});
+document.getElementById("btnSnooze").addEventListener("click", function () {
+  DB.alertSlot = null; renderDial();
+  toast("10분 뒤에 다시 알려드릴게요");
+});
+document.getElementById("btnRotateRest").addEventListener("click", function () {
+  post("/api/rotate", "slot=6").then(function () {
+    renderDial(); renderSchedule();
+    toast("7번(쉬는 칸)으로 돌렸어요");
+  });
+});
+
+// ---------- 설정 탭 ----------
+document.getElementById("vol").addEventListener("input", function (e) {
+  document.getElementById("volVal").textContent = e.target.value;
+});
+document.getElementById("btnSaveSound").addEventListener("click", function () {
+  const on = document.getElementById("soundOn").checked ? 1 : 0;
+  const v = document.getElementById("vol").value;
+  post("/api/sound", "on=" + on + "&volume=" + v).then(function () { toast("소리를 저장했어요"); });
+});
+document.getElementById("btnTestSound").addEventListener("click", function () {
+  post("/api/test-sound", "").then(function () {
+    toast("스피커로 소리가 나요 (미리보기에서는 소리가 안 나요)");
+  });
+});
+document.getElementById("btnSync").addEventListener("click", function () {
+  post("/api/sync", "").then(function () {
+    document.getElementById("timeMsg").textContent = "시간을 맞췄어요: 16:20";
+    toast("시간을 맞췄어요");
+  });
+});
+document.getElementById("btnManual").addEventListener("click", function () {
+  const t = document.getElementById("manualTime").value;
+  if (!t) { document.getElementById("timeMsg").textContent = "시간을 먼저 골라 주세요."; return; }
+  post("/api/manual-time", "time=" + encodeURIComponent(t)).then(function () {
+    document.getElementById("timeMsg").textContent = "시간을 " + t + "(으)로 맞췄어요";
+    toast("시간을 맞췄어요");
+  });
+});
+document.getElementById("btnSaveWifi").addEventListener("click", function () {
+  const s = document.getElementById("ssid").value.trim();
+  if (!s) { toast("와이파이 이름을 먼저 입력해 주세요"); return; }
+  post("/api/wifi", "ssid=" + encodeURIComponent(s) + "&pass=" + encodeURIComponent(document.getElementById("wpass").value))
+    .then(function () { toast("저장했어요. 약통이 다시 시작해요"); });
+});
+
+// ---------- AI 채팅: DB 기록으로만 답한다 (규칙은 mock; 진짜 연결은 폰이 Gemini API로) ----------
+function replyFor(q) {
+  const base = " (12/10 16:20 기준)";
+  if (/두 배|두배|두 번|두번/.test(q)) return "두 배로 먹지 마세요. 의사나 약사에게 물어보세요.";
+  if (/먹어도 돼|끊어|끊어도|효능|효과|부작용|괜찮아/.test(q)) return "그건 기록으로 답할 수 없어요. 약사나 의사에게 물어보세요.";
+  if (/오늘/.test(q) && /먹었/.test(q)) return "기록에 따르면 오늘(12/10) 2번 칸 약은 09:05에 먹었다고 기록됐어요." + base;
+  if (/다음/.test(q)) return "기록에 따르면 다음 약은 내일(12/11 금) 09:00, 3번 칸 비타민D 1알이에요." + base;
+  if (/놓쳤|놓친/.test(q)) return "기록에 따르면 12/09(화) 09:00, 1번 칸 약을 놓쳤어요." + base;
+  if (/이번 주|기록|요약/.test(q)) return "기록에 따르면 이번 약통은 12/09부터 6번 중 1번 먹었고, 1번 놓쳤어요. 다음은 내일 09:00, 3번 칸이에요." + base;
+  const m = q.match(/(\d)번/);
+  if (/돌려/.test(q) && m) {
+    const n = parseInt(m[1], 10);
+    post("/api/rotate", "slot=" + (n - 1)).then(function () { renderDial(); renderSchedule(); });
+    return n + "번 칸으로 돌릴게요.";
+  }
+  return "기록에 있는 것만 답할 수 있어요. '오늘 약 먹었어?'나 '다음 약 언제야?'처럼 물어봐 주세요.";
+}
+function addMsg(who, text) {
+  const el = document.createElement("div");
+  el.className = "msg " + who;
+  el.textContent = text; // textContent만 쓴다 (XSS 방지)
+  if (who === "ai") {
+    const ts = document.createElement("span");
+    ts.className = "ts"; ts.textContent = "12/10 16:20 기준";
+    el.appendChild(ts);
+  }
+  document.getElementById("msgs").appendChild(el);
+  el.scrollIntoView({ block: "nearest" });
+}
+function ask(q) {
+  if (!q.trim()) return;
+  addMsg("me", q);
+  document.getElementById("chatInput").value = "";
+  setTimeout(function () { addMsg("ai", replyFor(q)); }, 500);
+}
+document.getElementById("btnSend").addEventListener("click", function () {
+  ask(document.getElementById("chatInput").value);
+});
+document.getElementById("chatInput").addEventListener("keydown", function (e) {
+  if (e.key === "Enter") ask(e.target.value);
+});
+["오늘 약 먹었어?", "다음 약 언제야?", "놓친 약 있어?", "이 약 두 배로 먹어도 돼?"].forEach(function (q) {
+  const b = document.createElement("button");
+  b.type = "button"; b.textContent = q;
+  b.addEventListener("click", function () { ask(q); });
+  document.getElementById("quick").appendChild(b);
+});
+addMsg("ai", "안녕하세요. 기록에 있는 내용으로만 대답해요. 오늘 약 먹었는지, 다음 약이 언제인지 물어봐 주세요.");
+addMsg("me", "오늘 약 먹었어?");
+addMsg("ai", "기록에 따르면 오늘(12/10) 2번 칸 약은 09:05에 먹었다고 기록됐어요. 다음 약은 내일(12/11 금) 09:00, 3번 칸이에요.");
+
+// ---------- 시작 ----------
+renderDial();
+renderSchedule();
+renderPreview();
+fetch("/api/status").then(function (r) { return r.json(); }).then(function (d) {
+  document.getElementById("todayLine").textContent = "2026년 12월 10일 목요일 · 지금 " + d.now;
+});
+// 스크린샷용: ?shot=status|alert|register|schedule|chat|settings
+const shot = new URLSearchParams(location.search).get("shot");
+if (shot === "alert") {
+  showTab("status");
+  post("/api/demo", "").then(function () { renderDial(); });
+} else if (shot) {
+  showTab(shot);
+}
+</script>
+</body>
+</html>

@@ -1,0 +1,1679 @@
+/*
+ * 마음약속 MindPromise V1 — ESP32 8칸 약통 (최종본)
+ *
+ * 하는 일:
+ *  - 정해진 날짜+시간이 되면 해당 칸으로 모터를 돌리고 스피커로 알려준다
+ *  - 폰 웹앱(ESP32 내장 웹페이지)에서 약 등록(하루 1알 x 6일 / 하루 2알 x 3일),
+ *    상태 확인, "먹었어요" 기록, 수동 돌리기, 소리 설정, 시간 맞추기를 한다
+ *  - 와이파이가 없어도 된다: ESP32가 자기 와이파이(MindPromise)를 켠다
+ *
+ * 복용 방식 (8칸 = 8회분):
+ *  - 1~6번 칸에 날짜+시간을 자동 배정한다. 7번 칸은 쉬는 칸(고정), 8번은 예비.
+ *  - 먹는 시간이 아니면 7번(쉬는 칸)에 머물러 있다.
+ *  - "먹었어요"를 누르면 기록하고 7번으로 돌아간다.
+ *  - 60분이 지나면 "놓침"으로 기록하고 7번으로 돌아간다.
+ *
+ * 부품 (2026-11-09 디바이스마트 구매 목록 기준):
+ *  - ESP32 WROOM-32E 보드
+ *  - NEMA17 스텝모터 + A4988 드라이버 (1/16 마이크로스텝)
+ *  - Mini MP3 모듈(KE0092) + MicroSD 8GB + 40mm 스피커 3W
+ *  - 12V 3A 아답터 + LM2596 컨버터 (12V -> 5V)
+ *  - 마이크로스위치 (원점 확인용 1개), 택트 스위치 2개
+ *  - 부저·LED 없음 (설계에서 뺌). 소리는 MP3 모듈 + 스피커가 유일한 수단.
+ *  - RTC 모듈 없음! 시간은 폰(/api/time) 또는 와이파이 NTP로 받아오고 ESP32 안 시계로 유지
+ *  - MAX98357A 없음! 소리는 MP3 모듈 + SD카드로 낸다
+ *
+ * 배선은 README.md의 표를 볼 것.
+ */
+#include <Arduino.h>
+#include <WiFi.h>
+#include <WebServer.h>
+#include <Preferences.h>
+#include <AccelStepper.h>
+#include <DFRobotDFPlayerMini.h>
+#include <ArduinoJson.h>
+#include <time.h>
+#include <sys/time.h>
+
+// ---------- 핀 ----------
+#define PIN_STEP     26   // A4988 STEP
+#define PIN_DIR      25   // A4988 DIR
+#define PIN_ENABLE   33   // A4988 ENABLE (LOW = 동작)
+// A4988 MS1/MS2/MS3은 기판에서 3.3V에 직접 묶는다 (1/16 마이크로스텝 고정).
+// A4988 RESET/SLEEP도 3.3V에 묶는다 (안 묶으면 모터가 안 돈다).
+#define PIN_HOME     23   // 마이크로스위치 (원점, 눌리면 LOW). GPIO 34는 내부 풀업이 없어서 사용 금지
+// Serial2.begin(baud, config, rxPin, txPin) — rxPin은 ESP32가 받는 핀이다.
+// MP3 모듈 TX -> ESP32 16번, MP3 모듈 RX -> ESP32 17번 (17번과 모듈 RX 사이에 1kΩ 저항).
+#define PIN_DF_RX    16   // ESP32 RX2 (MP3 모듈 TX에 연결)
+#define PIN_DF_TX    17   // ESP32 TX2 (MP3 모듈 RX에 연결)
+#define PIN_DF_BUSY  35   // MP3 모듈 BUSY (LOW = 재생 중). INPUT_PULLUP으로 읽는다
+#define PIN_BTN_OK    4   // 택트 스위치 1: 먹었어요 확인
+#define PIN_BTN_SNOOZE 5  // 택트 스위치 2: 10분 뒤 다시 알림 (strapping pin: 부팅 중에는 누르지 말 것)
+
+// ---------- 모터 ----------
+#define STEPS_PER_REV  3200  // 200스텝 x 1/16 마이크로스텝
+#define STEPS_PER_SLOT 400   // 45도 = 3200 / 8
+#define SLOT_COUNT     8
+#define DOSE_COUNT     6     // 약이 들어가는 칸 (1~6번)
+#define REST_SLOT      6     // 7번 칸 (index 6) = 쉬는 칸 고정
+#define SPARE_SLOT     7     // 8번 칸 = 예비
+
+// ---------- 와이파이 ----------
+#define AP_NAME "MindPromise"
+#define AP_PASS "mindpromise"   // 8자 이상이어야 함
+
+// ---------- 시간 ----------
+#define KST_OFFSET (9 * 3600)   // 한국은 UTC+9
+#define REMIND_EVERY_MIN 10     // 안 먹으면 10분마다 다시 알림
+#define ALERT_WINDOW_MIN 60     // 정해진 시간부터 60분 안에만 알림
+#define MAX_EVENTS 24           // 복용 기록 로그 최대 개수
+
+AccelStepper stepper(AccelStepper::DRIVER, PIN_STEP, PIN_DIR);
+DFRobotDFPlayerMini mp3;
+WebServer server(80);
+Preferences prefs;
+
+// ---------- 약/복용 데이터 ----------
+String medName = "";
+String pattern = "1x6";        // "1x6" = 하루 1알 x 6일, "2x3" = 하루 2알 x 3일
+String startDate = "";         // YYYY-MM-DD
+int time1Min = 9 * 60;         // 하루 1알 패턴 시간 / 2알 패턴 아침 시간 (기본 09:00)
+int time2Min = 19 * 60;        // 2알 패턴 저녁 시간 (기본 19:00)
+
+struct Dose {
+  String date;      // YYYY-MM-DD
+  int minutes;      // 자정부터 지난 분 (-1 = 미설정)
+  bool taken;
+  int takenAt;      // 먹은 시각 (분, -1 = 없음)
+  bool missedLogged;
+};
+Dose doses[DOSE_COUNT];
+
+struct Ev {
+  String date;      // YYYY-MM-DD
+  int slot;         // 1~8
+  int minutes;
+  char type;        // 'T' 먹었어요, 'M' 놓쳤어요
+};
+Ev events[MAX_EVENTS];
+int eventCount = 0;
+
+bool soundOn = true;
+int volumeLevel = 20;          // MP3 볼륨 0~30
+int currentSlot = -1;          // 지금 약통이 가리키는 칸 (0~7, -1 = 모름/원점 실패)
+int targetSlot = -1;           // 회전 중인 목표 칸 (-1 = 정지 상태)
+int alertSlot = -1;            // 지금 알림 중인 칸 (dose index 0~5, -1 = 없음)
+bool demoAlert = false;        // 시연 알림이면 checkAlerts가 끄지 않는다
+bool alertSnoozed = false;     // 10분 뒤 다시 알림 (그동안 화면 알림 숨김)
+bool returnToRest = false;     // 회전 중이라 쉬는 칸으로 못 갔으면, 끝나고 다시 시도
+unsigned long lastRemindMs = 0;
+bool homingFailed = false;
+bool mp3Checked = false;       // 소리 재생을 한 번이라도 시도했는지
+bool mp3Error = false;         // 마지막 재생 시도 실패
+bool timeValid = false;        // ESP32 시간이 맞는지 (폰/NTP로 받았는지)
+
+// ---------- 시간 ----------
+// getLocalTime()은 두 번째 인자(타임아웃)를 생략하면 시간이 안 맞을 때 최대 5초간 멈춘다.
+// 그 동안 웹 UI와 모터가 멈춰서 탈조한다. 그래서 타임아웃 0ms로 부른다.
+bool getTm(struct tm &t) {
+  return getLocalTime(&t, 0);
+}
+
+bool timeOK() {
+  struct tm t;
+  if (!getTm(t)) return false;
+  return (t.tm_year + 1900) >= 2024;
+}
+
+String todayStr() {
+  struct tm t;
+  if (!getTm(t)) return "";
+  char buf[16];
+  strftime(buf, sizeof(buf), "%Y-%m-%d", &t);
+  return String(buf);
+}
+
+String nowStr() {
+  struct tm t;
+  if (!getTm(t)) return "--:--";
+  char buf[8];
+  strftime(buf, sizeof(buf), "%H:%M", &t);
+  return String(buf);
+}
+
+int nowMinutes() {
+  struct tm t;
+  if (!getTm(t)) return -1;
+  return t.tm_hour * 60 + t.tm_min;
+}
+
+String minutesToStr(int m) {
+  if (m < 0) return "";
+  char buf[16];
+  snprintf(buf, sizeof(buf), "%02d:%02d", m / 60, m % 60);
+  return String(buf);
+}
+
+// "09:00"만 받는다. 이상하면 -1.
+int strToMinutes(const String &s) {
+  if (s.length() != 5 || s.charAt(2) != ':') return -1;
+  for (int i = 0; i < 5; i++) {
+    if (i == 2) continue;
+    if (!isDigit(s.charAt(i))) return -1;
+  }
+  int h = s.substring(0, 2).toInt();
+  int m = s.substring(3, 5).toInt();
+  if (h < 0 || h > 23 || m < 0 || m > 59) return -1;
+  return h * 60 + m;
+}
+
+bool validDateStr(const String &s) {
+  if (s.length() != 10 || s.charAt(4) != '-' || s.charAt(7) != '-') return false;
+  for (int i = 0; i < 10; i++) {
+    if (i == 4 || i == 7) continue;
+    if (!isDigit(s.charAt(i))) return false;
+  }
+  int m = s.substring(5, 7).toInt();
+  int d = s.substring(8, 10).toInt();
+  return m >= 1 && m <= 12 && d >= 1 && d <= 31;
+}
+
+String mmdd(const String &ymd) {
+  if (!validDateStr(ymd)) return "";
+  return ymd.substring(5, 7) + "/" + ymd.substring(8, 10);
+}
+
+String dateAdd(const String &ymd, int days) {
+  if (!validDateStr(ymd)) return "";
+  struct tm t = {0};
+  t.tm_year = ymd.substring(0, 4).toInt() - 1900;
+  t.tm_mon = ymd.substring(5, 7).toInt() - 1;
+  t.tm_mday = ymd.substring(8, 10).toInt() + days;
+  t.tm_hour = 12;
+  mktime(&t);
+  char buf[16];
+  strftime(buf, sizeof(buf), "%Y-%m-%d", &t);
+  return String(buf);
+}
+
+// "2026-12-10" -> "12/10 (목)"
+String dateShort(const String &ymd) {
+  if (!validDateStr(ymd)) return ymd;
+  struct tm t = {0};
+  t.tm_year = ymd.substring(0, 4).toInt() - 1900;
+  t.tm_mon = ymd.substring(5, 7).toInt() - 1;
+  t.tm_mday = ymd.substring(8, 10).toInt();
+  t.tm_hour = 12;
+  mktime(&t);
+  static const char *wd[] = {"일", "월", "화", "수", "목", "금", "토"};
+  char buf[24];
+  snprintf(buf, sizeof(buf), "%02d/%02d (%s)", t.tm_mon + 1, t.tm_mday, wd[t.tm_wday]);
+  return String(buf);
+}
+
+// "2026-12-10" -> "2026년 12월 10일 목요일"
+String dateLong(const String &ymd) {
+  if (!validDateStr(ymd)) return ymd;
+  struct tm t = {0};
+  t.tm_year = ymd.substring(0, 4).toInt() - 1900;
+  t.tm_mon = ymd.substring(5, 7).toInt() - 1;
+  t.tm_mday = ymd.substring(8, 10).toInt();
+  t.tm_hour = 12;
+  mktime(&t);
+  static const char *wd[] = {"일", "월", "화", "수", "목", "금", "토"};
+  char buf[40];
+  snprintf(buf, sizeof(buf), "%d년 %02d월 %02d일 %s요일",
+           t.tm_year + 1900, t.tm_mon + 1, t.tm_mday, wd[t.tm_wday]);
+  return String(buf);
+}
+
+// 복용 시각을 epoch(초)로. 날짜가 없으면 -1.
+time_t doseEpoch(int i) {
+  if (i < 0 || i >= DOSE_COUNT) return -1;
+  if (!validDateStr(doses[i].date) || doses[i].minutes < 0) return -1;
+  struct tm t = {0};
+  t.tm_year = doses[i].date.substring(0, 4).toInt() - 1900;
+  t.tm_mon = doses[i].date.substring(5, 7).toInt() - 1;
+  t.tm_mday = doses[i].date.substring(8, 10).toInt();
+  t.tm_hour = doses[i].minutes / 60;
+  t.tm_min = doses[i].minutes % 60;
+  return mktime(&t);
+}
+
+// ---------- 저장/불러오기 ----------
+String encodeEvents() {
+  String s;
+  for (int i = 0; i < eventCount; i++) {
+    if (i > 0) s += ";";
+    s += events[i].date + "," + String(events[i].slot) + "," +
+         String(events[i].minutes) + "," + String(events[i].type);
+  }
+  return s;
+}
+
+void decodeEvents(const String &s) {
+  eventCount = 0;
+  int start = 0;
+  while (start < s.length() && eventCount < MAX_EVENTS) {
+    int end = s.indexOf(';', start);
+    if (end < 0) end = s.length();
+    String item = s.substring(start, end);
+    int c1 = item.indexOf(',');
+    int c2 = item.indexOf(',', c1 + 1);
+    int c3 = item.indexOf(',', c2 + 1);
+    if (c1 > 0 && c2 > 0 && c3 > 0) {
+      events[eventCount].date = item.substring(0, c1);
+      events[eventCount].slot = item.substring(c1 + 1, c2).toInt();
+      events[eventCount].minutes = item.substring(c2 + 1, c3).toInt();
+      events[eventCount].type = item.charAt(c3 + 1);
+      eventCount++;
+    }
+    start = end + 1;
+  }
+}
+
+void saveSettings() {
+  prefs.begin("mindpromise", false);
+  prefs.putString("medName", medName);
+  prefs.putString("pattern", pattern);
+  prefs.putString("startDate", startDate);
+  prefs.putInt("time1", time1Min);
+  prefs.putInt("time2", time2Min);
+  for (int i = 0; i < DOSE_COUNT; i++) {
+    String k = String(i);
+    prefs.putString(("dDate" + k).c_str(), doses[i].date);
+    prefs.putInt(("dMin" + k).c_str(), doses[i].minutes);
+    prefs.putBool(("dTaken" + k).c_str(), doses[i].taken);
+    prefs.putInt(("dTakenAt" + k).c_str(), doses[i].takenAt);
+    prefs.putBool(("dMissed" + k).c_str(), doses[i].missedLogged);
+  }
+  prefs.putBool("soundOn", soundOn);
+  prefs.putInt("volume", volumeLevel);
+  prefs.putString("events", encodeEvents());
+  prefs.end();
+}
+
+void loadSettings() {
+  prefs.begin("mindpromise", true);
+  medName = prefs.getString("medName", "");
+  pattern = prefs.getString("pattern", "1x6");
+  if (pattern != "1x6" && pattern != "2x3") pattern = "1x6";
+  startDate = prefs.getString("startDate", "");
+  time1Min = prefs.getInt("time1", 9 * 60);
+  time2Min = prefs.getInt("time2", 19 * 60);
+  for (int i = 0; i < DOSE_COUNT; i++) {
+    String k = String(i);
+    doses[i].date = prefs.getString(("dDate" + k).c_str(), "");
+    doses[i].minutes = prefs.getInt(("dMin" + k).c_str(), -1);
+    doses[i].taken = prefs.getBool(("dTaken" + k).c_str(), false);
+    doses[i].takenAt = prefs.getInt(("dTakenAt" + k).c_str(), -1);
+    doses[i].missedLogged = prefs.getBool(("dMissed" + k).c_str(), false);
+  }
+  soundOn = prefs.getBool("soundOn", true);
+  volumeLevel = prefs.getInt("volume", 20);
+  decodeEvents(prefs.getString("events", ""));
+  prefs.end();
+}
+
+// ---------- 복용 기록 로그 (최신 기록이 앞에, 최대 24개) ----------
+void logEvent(const String &date, int slot, int minutes, char type) {
+  if (eventCount >= MAX_EVENTS) {
+    for (int i = MAX_EVENTS - 1; i > 0; i--) events[i] = events[i - 1];
+  } else {
+    for (int i = eventCount; i > 0; i--) events[i] = events[i - 1];
+    eventCount++;
+  }
+  events[0].date = date;
+  events[0].slot = slot;
+  events[0].minutes = minutes;
+  events[0].type = type;
+  saveSettings();
+}
+
+// ---------- 약 등록: 패턴대로 6칸에 날짜+시간 채우기 ----------
+// 1x6: 6일간 매일 time1. 2x3: 3일간 time1/time2 (아침/저녁).
+void applyCourse() {
+  for (int i = 0; i < DOSE_COUNT; i++) {
+    int day, mins;
+    if (pattern == "2x3") { day = i / 2; mins = (i % 2 == 0) ? time1Min : time2Min; }
+    else { day = i; mins = time1Min; }
+    doses[i].date = dateAdd(startDate, day);
+    doses[i].minutes = mins;
+    doses[i].taken = false;
+    doses[i].takenAt = -1;
+    doses[i].missedLogged = false;
+  }
+  alertSlot = -1;
+  demoAlert = false;
+  alertSnoozed = false;
+}
+
+// ---------- 칸 상태 ----------
+// taken / missed / next / planned / rest
+String slotState(int i, time_t nowEpoch, int nextIdx) {
+  if (i >= DOSE_COUNT) return "rest";
+  if (doses[i].date == "" || doses[i].minutes < 0) return "planned";
+  if (doses[i].taken) return "taken";
+  time_t ep = doseEpoch(i);
+  if (ep > 0 && nowEpoch > 0 && nowEpoch > ep + (long)ALERT_WINDOW_MIN * 60) return "missed";
+  if (i == nextIdx) return "next";
+  return "planned";
+}
+
+// 아직 안 먹고, 알림 창(60분)을 넘기지 않은 가장 이른 복용. 없으면 -1.
+int nextDoseIndex(time_t nowEpoch) {
+  int best = -1;
+  time_t bestEp = 0;
+  for (int i = 0; i < DOSE_COUNT; i++) {
+    if (doses[i].taken) continue;
+    time_t ep = doseEpoch(i);
+    if (ep <= 0) continue;
+    if (nowEpoch > 0 && nowEpoch > ep + (long)ALERT_WINDOW_MIN * 60) continue;  // 이미 놓침
+    if (best < 0 || ep < bestEp) { best = i; bestEp = ep; }
+  }
+  return best;
+}
+
+// ---------- 소리 (MP3 모듈 + 스피커만. 부저 없음) ----------
+bool playReminder() {
+  if (!soundOn) return false;
+  mp3.volume(volumeLevel);
+  mp3.playMp3Folder(1);  // SD카드 /mp3/0001.mp3: "약 먹을 시간이에요"
+  // BUSY 핀이 600ms 안에 LOW로 떨어지면 재생 중. 안 떨어지면 실패 (파일 없음/모듈 문제).
+  // mp3.begin()은 ACK를 끄면 항상 true라서 믿지 않는다. BUSY 확인이 유일한 확인 방법.
+  unsigned long t0 = millis();
+  bool ok = false;
+  while (millis() - t0 < 600) {
+    stepper.run();  // 기다리는 동안에도 모터는 계속 돌린다
+    if (digitalRead(PIN_DF_BUSY) == LOW) { ok = true; break; }
+    yield();
+  }
+  mp3Checked = true;
+  mp3Error = !ok;
+  return ok;
+}
+
+// ---------- 모터 ----------
+bool rotateToSlot(int slot) {
+  if (slot < 0 || slot >= SLOT_COUNT) return false;
+  if (stepper.isRunning()) return false;  // 회전 중에는 새 명령 무시
+  int target = slot * STEPS_PER_SLOT;
+  long cur = stepper.currentPosition() % STEPS_PER_REV;
+  if (cur < 0) cur += STEPS_PER_REV;
+  long diff = target - cur;
+  if (diff < 0) diff += STEPS_PER_REV;  // 앞으로만 돈다
+  digitalWrite(PIN_ENABLE, LOW);        // 드라이버 켜기
+  stepper.move(diff);
+  targetSlot = slot;  // currentSlot은 회전이 끝난 뒤 loop()에서 갱신
+  return true;
+}
+
+// 쉬는 칸으로. 회전 중이면 나중에 다시 시도한다.
+void goRest() {
+  if (!rotateToSlot(REST_SLOT)) returnToRest = true;
+}
+
+void doHoming() {
+  // 원점(1번 칸) 찾기. 예전 버그는 "스위치에서 80스텝 뒤로 물러난 곳을 원점 0"으로
+  // 삼아서, 스위치 위에서 부팅할 때마다 9도씩 밀리는 것이었다. 지금은 스위치가
+  // 눌리는 지점(모서리) 자체를 원점으로 잡는다.
+  digitalWrite(PIN_ENABLE, LOW);
+  homingFailed = false;
+  // 1) 이미 스위치가 눌려 있으면 앞으로 천천히 돌아서 스위치에서 벗어난다.
+  if (digitalRead(PIN_HOME) == LOW) {
+    stepper.setSpeed(200);
+    unsigned long t0 = millis();
+    while (digitalRead(PIN_HOME) == LOW && millis() - t0 < 15000) {
+      stepper.runSpeed();
+      yield();
+    }
+    if (digitalRead(PIN_HOME) == LOW) homingFailed = true;
+  }
+  // 2) 뒤로 천천히 돌아서 스위치가 눌릴 때까지 (원점 근처).
+  if (!homingFailed) {
+    stepper.setSpeed(-200);
+    unsigned long t0 = millis();
+    while (digitalRead(PIN_HOME) == HIGH && millis() - t0 < 20000) {
+      stepper.runSpeed();
+      yield();
+    }
+    if (digitalRead(PIN_HOME) == HIGH) homingFailed = true;
+  }
+  // 3) 앞으로 천천히 가서 스위치가 떨어졌다가, 뒤로 천천히 가서 다시 눌리는 지점을 원점으로 잡는다.
+  if (!homingFailed) {
+    stepper.setSpeed(120);
+    unsigned long t0 = millis();
+    while (digitalRead(PIN_HOME) == LOW && millis() - t0 < 5000) {
+      stepper.runSpeed();
+      yield();
+    }
+    stepper.setSpeed(-120);
+    t0 = millis();
+    while (digitalRead(PIN_HOME) == HIGH && millis() - t0 < 5000) {
+      stepper.runSpeed();
+      yield();
+    }
+    if (digitalRead(PIN_HOME) == HIGH) homingFailed = true;
+  }
+  if (homingFailed) {
+    currentSlot = -1;  // 위치를 모른다. 화면에 경고를 보여준다.
+    Serial.println("Homing failed");
+  } else {
+    stepper.setCurrentPosition(0);
+    currentSlot = 0;  // 1번 칸
+    Serial.println("Homing ok");
+  }
+  targetSlot = -1;
+}
+
+// ---------- 먹었어요 ----------
+void markTaken(int slot) {
+  // slot: 칸 index 0~7. 약이 있는 칸(0~5)이면 기록을 남긴다.
+  int now = nowMinutes();
+  if (slot >= 0 && slot < DOSE_COUNT && doses[slot].date != "") {
+    doses[slot].taken = true;
+    doses[slot].takenAt = now;
+    logEvent(doses[slot].date, slot + 1, now, 'T');
+  }
+  if (alertSlot == slot) { alertSlot = -1; demoAlert = false; alertSnoozed = false; }
+  saveSettings();
+  goRest();  // 먹고 나면 쉬는 칸으로 돌아간다
+}
+
+// ---------- 알림 확인 (5초마다) ----------
+void checkAlerts() {
+  if (!timeOK()) return;  // 시간을 아직 모르면 알림 안 함
+  time_t nowEp = time(nullptr);
+
+  // 알림 중이면: 60분 지났는지 / 10분마다 다시 알림
+  if (alertSlot >= 0) {
+    if (!demoAlert) {
+      time_t ep = doseEpoch(alertSlot);
+      if (ep > 0 && nowEp > ep + (long)ALERT_WINDOW_MIN * 60) {
+        // 60분 지남: 놓침으로 기록하고 쉬는 칸으로
+        doses[alertSlot].missedLogged = true;
+        logEvent(doses[alertSlot].date, alertSlot + 1, doses[alertSlot].minutes, 'M');
+        saveSettings();
+        alertSlot = -1;
+        goRest();
+        return;
+      }
+    }
+    // 10분마다 다시 알림 (스누즈 중이면 10분이 지나야 다시 울린다)
+    if (millis() - lastRemindMs > (unsigned long)REMIND_EVERY_MIN * 60 * 1000) {
+      playReminder();
+      lastRemindMs = millis();
+      alertSnoozed = false;  // 다시 알림: 화면에도 다시 보여준다
+    }
+    return;
+  }
+
+  // 새로 알릴 시간이 됐는지 확인
+  for (int i = 0; i < DOSE_COUNT; i++) {
+    if (doses[i].taken || doses[i].missedLogged) continue;
+    time_t ep = doseEpoch(i);
+    if (ep <= 0) continue;
+    if (nowEp >= ep && nowEp < ep + (long)ALERT_WINDOW_MIN * 60) {
+      alertSlot = i;
+      demoAlert = false;
+      alertSnoozed = false;
+      rotateToSlot(i);
+      playReminder();
+      lastRemindMs = millis();
+      return;
+    }
+  }
+
+  // 놓친 약 기록 (알림 창을 넘겼는데 아직 기록 안 된 것 — 전원이 꺼져 있었던 경우 등)
+  for (int i = 0; i < DOSE_COUNT; i++) {
+    if (doses[i].taken || doses[i].missedLogged) continue;
+    time_t ep = doseEpoch(i);
+    if (ep > 0 && nowEp > ep + (long)ALERT_WINDOW_MIN * 60) {
+      doses[i].missedLogged = true;
+      logEvent(doses[i].date, i + 1, doses[i].minutes, 'M');
+      saveSettings();
+      if (currentSlot == i) goRest();
+    }
+  }
+}
+
+// ---------- 웹앱 HTML ----------
+// ESP32 안에 들어가는 페이지. 미리보기와 같은 파일이다 (mock 부분은 뺐다).
+// 글자 크고 버튼 크게 만들었다. 외부 CDN·폰트·라이브러리 없음.
+const char PAGE_HTML[] PROGMEM = R"HTML(<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>마음약속</title>
+<!--
+  마음약속 웹앱 (ESP32 내장 페이지, main.cpp의 PAGE_HTML)
+  - 파일 1개. 외부 CDN·폰트·라이브러리 없음.
+  - 상태는 /api/status에서 받아온다. 원본은 ESP32(NVS).
+  - 페이지가 열리면 폰 시간(Date.now())을 /api/time으로 보내 시간을 맞춘다 (RTC 없음).
+  - 부저·LED 없음. 소리는 MP3 모듈 + 스피커만.
+-->
+<style>
+  * { box-sizing: border-box; }
+  :root {
+    --accent: #2563eb; --accent-dark: #1d4ed8;
+    --green: #15803d; --amber: #b45309; --red: #dc2626;
+    --bg: #f6f6f4; --card: #ffffff; --text: #1a1a1a; --muted: #6b7280;
+    --border: #e5e7eb; --soft: #f0f0ee;
+  }
+  html { -webkit-text-size-adjust: 100%; }
+  body {
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans KR", sans-serif;
+    margin: 0; padding: 0; background: var(--bg); color: var(--text);
+    font-size: 18px; line-height: 1.55;
+  }
+  .wrap { max-width: 480px; margin: 0 auto; padding: 20px 18px 110px; }
+  header { padding: 8px 4px 4px; }
+  header h1 { font-size: 30px; margin: 0; letter-spacing: -0.5px; }
+  header .sub { color: var(--muted); font-size: 16px; margin-top: 2px; }
+  .card {
+    background: var(--card); border: 1px solid var(--border); border-radius: 18px;
+    padding: 20px; margin-top: 16px;
+  }
+  .card h2 { font-size: 20px; margin: 0 0 6px; }
+  .card .hint { color: var(--muted); font-size: 15px; margin: 0 0 10px; }
+  .big { font-size: 24px; font-weight: 700; line-height: 1.35; }
+  .huge { font-size: 44px; font-weight: 800; line-height: 1.1; letter-spacing: -1px; }
+  .muted { color: var(--muted); }
+  .accent { color: var(--accent); }
+  .row { display: flex; align-items: center; gap: 10px; }
+  .row.between { justify-content: space-between; }
+  .btn {
+    display: inline-block; width: 100%; min-height: 56px; border: none; border-radius: 14px;
+    background: var(--accent); color: #fff; font-size: 19px; font-weight: 700;
+    padding: 14px 18px; cursor: pointer; text-align: center; margin-top: 10px;
+  }
+  .btn:active { background: var(--accent-dark); }
+  .btn.green { background: var(--green); }
+  .btn.gray { background: #e5e7eb; color: var(--text); }
+  .btn.small { width: auto; min-height: 48px; font-size: 17px; padding: 10px 16px; margin-top: 0; }
+  .btn:disabled { opacity: .45; }
+  .chip {
+    display: inline-block; font-size: 15px; font-weight: 700; padding: 4px 12px;
+    border-radius: 999px; white-space: nowrap;
+  }
+  .chip.taken { background: #dcfce7; color: var(--green); }
+  .chip.next { background: #dbeafe; color: var(--accent); }
+  .chip.plan { background: var(--soft); color: var(--muted); }
+  .chip.missed { background: #fee2e2; color: var(--red); }
+  .chip.rest { background: var(--soft); color: var(--muted); border: 1px dashed #c4c4c0; }
+  .alert {
+    background: #fff7ed; border: 2px solid #fdba74; border-radius: 18px;
+    padding: 20px; margin-top: 16px;
+  }
+  .alert h2 { font-size: 22px; margin: 0 0 4px; color: #9a3412; }
+  .dial { position: relative; width: 220px; height: 220px; margin: 14px auto 4px; }
+  .dial .dot {
+    position: absolute; width: 52px; height: 52px; margin: -26px 0 0 -26px;
+    border-radius: 50%; background: #fff; border: 2px solid #d4d4d0;
+    display: flex; align-items: center; justify-content: center;
+    font-size: 20px; font-weight: 700;
+  }
+  .dial .dot.cur { background: var(--accent); border-color: var(--accent); color: #fff; }
+  .dial .dot.taken { background: #dcfce7; border-color: var(--green); color: var(--green); }
+  .dial .dot.rest { border-style: dashed; color: var(--muted); background: var(--soft); }
+  .dial .dot.next { border-color: var(--accent); color: var(--accent); box-shadow: 0 0 0 3px #dbeafe; }
+  .dial .dot.cur { color: #fff; }
+  .dial .center {
+    position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%);
+    text-align: center; font-size: 15px; color: var(--muted); line-height: 1.4;
+  }
+  .dial .center b { display: block; font-size: 19px; color: var(--text); }
+  .legend { display: flex; flex-wrap: wrap; gap: 6px 14px; justify-content: center; font-size: 15px; color: var(--muted); margin-top: 6px; }
+  .legend i { display: inline-block; width: 12px; height: 12px; border-radius: 50%; margin-right: 4px; vertical-align: -1px; }
+  .slotrow { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; padding: 16px 0; border-top: 1px solid var(--border); }
+  .slotrow:first-of-type { border-top: none; }
+  .num {
+    width: 52px; height: 52px; flex: 0 0 52px; border-radius: 50%;
+    background: var(--soft); display: flex; align-items: center; justify-content: center;
+    font-size: 20px; font-weight: 800;
+  }
+  .num.cur { background: var(--accent); color: #fff; }
+  .num.rest { border: 2px dashed #c4c4c0; color: var(--muted); background: #fff; }
+  .slotrow .info { flex: 1; min-width: 0; }
+  .slotrow .info .t { font-size: 18px; font-weight: 700; }
+  .slotrow .info .s { font-size: 15px; color: var(--muted); }
+  .pattern {
+    display: block; width: 100%; text-align: left; background: #fff;
+    border: 2px solid var(--border); border-radius: 16px; padding: 16px 18px;
+    margin-top: 10px; cursor: pointer; font-size: 18px; color: var(--text);
+  }
+  .pattern.sel { border-color: var(--accent); background: #eff6ff; }
+  .pattern b { font-size: 20px; display: block; }
+  .pattern span { color: var(--muted); font-size: 15px; }
+  label.f { display: block; font-size: 16px; font-weight: 700; margin: 16px 0 6px; }
+  input[type=text], input[type=date], input[type=time], input[type=password] {
+    width: 100%; font-size: 19px; padding: 13px 14px; border: 1.5px solid var(--border);
+    border-radius: 12px; background: #fff; color: var(--text);
+  }
+  input[type=range] { width: 100%; height: 32px; accent-color: var(--accent); }
+  .tpl { display: inline-block; border: 1.5px solid var(--border); background: #fff; border-radius: 999px;
+    padding: 8px 16px; font-size: 16px; margin: 4px 6px 0 0; cursor: pointer; }
+  .tpl.sel { border-color: var(--accent); color: var(--accent); font-weight: 700; }
+  .switch { display: flex; align-items: center; justify-content: space-between; padding: 6px 0; font-size: 19px; font-weight: 700; }
+  .switch input { width: 28px; height: 28px; accent-color: var(--accent); }
+  .notice { background: #fffbeb; border: 1px solid #fde68a; border-radius: 14px; padding: 14px 16px; font-size: 15px; line-height: 1.5; margin-top: 16px; }
+  .msgs { margin-top: 14px; display: flex; flex-direction: column; gap: 10px; }
+  .msg { max-width: 86%; padding: 13px 16px; border-radius: 18px; font-size: 17px; line-height: 1.5; }
+  .msg.ai { background: #fff; border: 1px solid var(--border); border-bottom-left-radius: 6px; align-self: flex-start; }
+  .msg.me { background: var(--accent); color: #fff; border-bottom-right-radius: 6px; align-self: flex-end; }
+  .msg .ts { display: block; font-size: 12px; opacity: .65; margin-top: 6px; }
+  .quick { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
+  .quick button { border: 1.5px solid var(--border); background: #fff; border-radius: 999px;
+    padding: 9px 15px; font-size: 16px; cursor: pointer; color: var(--text); }
+  .chatbar { display: flex; gap: 8px; margin-top: 14px; }
+  .chatbar input { flex: 1; margin: 0; }
+  .chatbar button { width: 64px; min-height: 56px; margin-top: 0; padding: 0; }
+  .toast {
+    position: fixed; left: 50%; bottom: 92px; transform: translateX(-50%);
+    background: #111827; color: #fff; padding: 12px 20px; border-radius: 999px;
+    font-size: 17px; display: none; z-index: 50; white-space: nowrap;
+  }
+  nav {
+    position: fixed; left: 0; right: 0; bottom: 0; background: #fff;
+    border-top: 1px solid var(--border); display: flex; z-index: 40;
+  }
+  nav button {
+    flex: 1; border: none; background: none; padding: 12px 0 14px;
+    font-size: 15px; font-weight: 700; color: var(--muted); cursor: pointer;
+  }
+  nav button.on { color: var(--accent); }
+  nav button .ic { display: block; font-size: 22px; line-height: 1.2; }
+  .tab { display: none; }
+  .tab.on { display: block; }
+  .kv { display: flex; justify-content: space-between; padding: 10px 0; border-top: 1px solid var(--border); font-size: 17px; }
+  .kv:first-of-type { border-top: none; }
+  .kv b { font-weight: 700; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <h1>마음약속</h1>
+    <div class="sub" id="todayLine">시간을 확인하는 중...</div>
+  </header>
+
+  <!-- ============ 1. 상태 ============ -->
+  <section class="tab on" id="tab-status">
+    <div class="notice" id="homeWarn" style="display:none;background:#fef2f2;border-color:#fecaca">
+      <b>원점을 못 찾았어요.</b><br>칸 번호가 틀어질 수 있어요. 전원을 껐다 켜보세요. 그래도 안 되면 마이크로스위치 배선을 확인해 주세요.
+    </div>
+    <div class="notice" id="mp3Warn" style="display:none;background:#fef2f2;border-color:#fecaca">
+      <b>소리가 안 나요.</b><br>MP3 모듈·SD카드·스피커를 확인해 주세요. SD카드 /mp3 폴더에 0001.mp3가 있어야 해요.
+    </div>
+    <div class="notice" id="mp3Unknown" style="display:none">
+      <b>소리를 아직 확인 안 했어요.</b><br>설정 탭에서 "소리 테스트"를 눌러 확인해 주세요.
+    </div>
+    <div class="alert" id="alertBox" style="display:none">
+      <h2 id="alertTitle">3번 칸 약 먹을 시간이에요</h2>
+      <p style="margin:0 0 6px">스피커로 소리가 나요. 먹고 나서 아래 버튼을 눌러 주세요.</p>
+      <button class="btn green" id="btnTakenAlert">먹었어요</button>
+      <button class="btn gray" id="btnSnooze">10분 뒤에 다시 알리기</button>
+    </div>
+
+    <div class="card">
+      <h2>지금 약통</h2>
+      <div class="huge"><span id="curSlot">7</span>번 칸</div>
+      <div class="big" id="curSlotDesc" style="font-size:20px">쉬는 칸에 있어요</div>
+      <p class="hint">먹는 시간이 아닐 때는 빈 칸(쉬는 칸)에 멈춰 있어요. 약이 안 보여서 실수로 먹는 일이 없어요.</p>
+      <div class="dial" id="dial"><div class="center"><b id="dialCenter">7번</b><span id="dialCenterSub">쉬는 칸</span></div></div>
+      <div class="legend">
+        <span><i style="background:#2563eb"></i>지금 여기</span>
+        <span><i style="background:#15803d"></i>먹었어요</span>
+        <span><i style="background:#fff;border:2px solid #2563eb"></i>다음 약</span>
+        <span><i style="background:#f0f0ee;border:1px dashed #c4c4c0"></i>쉬는 칸</span>
+      </div>
+      <p class="hint" style="text-align:center;margin-top:10px">통 번호는 1번(위쪽 입구)부터 시계방향으로 8번이에요.</p>
+    </div>
+
+    <div class="card">
+      <h2>다음 약</h2>
+      <div class="big" id="nextDose">확인 중...</div>
+      <p class="hint" id="nextMed"></p>
+      <div class="kv"><span>오늘 먹었는지</span><b id="todayTaken">확인 중...</b></div>
+      <div class="kv"><span>이번 약통</span><b id="courseLine">확인 중...</b></div>
+      <div class="kv"><span>남은 약</span><b id="remainLine">확인 중...</b></div>
+    </div>
+
+    <div class="card">
+      <h2>바로 하기</h2>
+      <button class="btn green" id="btnDemo">시연하기 (다음 칸으로 돌리고 소리 내기)</button>
+      <button class="btn gray" id="btnRotateRest">쉬는 칸(7번)으로 돌리기</button>
+      <p class="hint">수동으로 돌리고 싶으면 시간표 탭에서 칸을 눌러 주세요.</p>
+    </div>
+  </section>
+
+  <!-- ============ 2. 약 등록 ============ -->
+  <section class="tab" id="tab-register">
+    <div class="card">
+      <h2>약 등록하기</h2>
+      <p class="hint">한 번 등록하면 정해진 날짜·시간에 알아서 알려줘요. 같은 약을 오래 먹는 경우에 맞게 만들었어요.</p>
+      <label class="f">약 이름</label>
+      <input type="text" id="medName" value="비타민D" placeholder="예: 비타민D">
+      <div style="margin-top:6px">
+        <span class="tpl sel" data-med="비타민D">비타민D</span>
+        <span class="tpl" data-med="오메가3">오메가3</span>
+        <span class="tpl" data-med="유산균">유산균</span>
+        <span class="tpl" data-med="혈압약">혈압약</span>
+      </div>
+      <label class="f">얼마나 먹을까요?</label>
+      <button class="pattern sel" id="pat1" type="button"><b>하루 1알 × 6일</b><span>6칸을 쓰고, 7·8번은 쉬는 칸으로 비워둬요</span></button>
+      <button class="pattern" id="pat2" type="button"><b>하루 2알 × 3일</b><span>6칸을 쓰고, 7·8번은 쉬는 칸으로 비워둬요</span></button>
+      <label class="f">첫날</label>
+      <input type="date" id="startDate" value="2026-12-10">
+      <label class="f">먹는 시간</label>
+      <div class="row">
+        <input type="time" id="time1" value="09:00" style="flex:1">
+        <input type="time" id="time2" value="19:00" style="flex:1;display:none">
+      </div>
+      <p class="hint" id="time2Hint" style="display:none">하루 2알이면 아침·저녁 시간을 정해 주세요.</p>
+    </div>
+
+    <div class="card">
+      <h2>이렇게 채워져요</h2>
+      <div id="previewList"></div>
+      <p class="hint">7번·8번 칸은 비워둬요. 먹는 시간이 아닐 때는 7번(쉬는 칸)에 멈춰 있어요.</p>
+      <button class="btn" id="btnSaveMed">저장하기</button>
+    </div>
+  </section>
+
+  <!-- ============ 3. 시간표 ============ -->
+  <section class="tab" id="tab-schedule">
+    <div class="card">
+      <h2>8칸 시간표</h2>
+      <p class="hint" id="scheduleSub">비타민D · 하루 1알 × 6일 (12/09 ~ 12/14)</p>
+      <div id="scheduleList"></div>
+    </div>
+    <div class="card">
+      <h2>지난 기록</h2>
+      <div id="pastLog"></div>
+      <p class="hint">기록은 약통 안에 저장돼요. 전원을 껐다 켜도 남아 있어요.</p>
+    </div>
+  </section>
+
+  <!-- ============ 4. AI 채팅 ============ -->
+  <section class="tab" id="tab-chat">
+    <div class="notice">
+      <b>AI는 기록에 있는 내용으로만 대답해요.</b><br>
+      약을 먹어도 되는지, 끊어도 되는지, 두 배로 먹어도 되는지는 말하지 않아요. 그런 건 약사나 의사에게 물어보세요.<br>
+      채팅은 폰 인터넷이 될 때만 돼요.
+    </div>
+    <div class="msgs" id="msgs"></div>
+    <div class="quick" id="quick"></div>
+    <div class="chatbar">
+      <input type="text" id="chatInput" placeholder="예: 오늘 약 먹었어?" autocomplete="off">
+      <button class="btn" id="btnSend" type="button">보내기</button>
+    </div>
+    <p class="hint" style="text-align:center">나중에 마이크가 붙으면 말로 물어볼 수 있어요.</p>
+  </section>
+
+  <!-- ============ 5. 설정 ============ -->
+  <section class="tab" id="tab-settings">
+    <div class="card">
+      <h2>소리</h2>
+      <p class="hint">소리는 스피커로 나요. (MP3 모듈 + 스피커)</p>
+      <div class="switch"><span>소리 켜기</span><input type="checkbox" id="soundOn" checked></div>
+      <label class="f">소리 크기 <span id="volVal">20</span> / 30</label>
+      <input type="range" id="vol" min="0" max="30" value="20">
+      <button class="btn" id="btnSaveSound">소리 저장</button>
+      <button class="btn gray" id="btnTestSound">소리 테스트</button>
+    </div>
+
+    <div class="card">
+      <h2>시간 맞추기</h2>
+      <p class="hint">시간이 틀리면 알림도 틀리게 울려요.</p>
+      <button class="btn" id="btnSync">와이파이로 시간 받아오기</button>
+      <label class="f">직접 시간 맞추기</label>
+      <div class="row">
+        <input type="time" id="manualTime" style="flex:1">
+        <button class="btn small" id="btnManual" type="button">맞추기</button>
+      </div>
+      <p class="hint" id="timeMsg"></p>
+    </div>
+
+    <div class="card">
+      <h2>와이파이 설정</h2>
+      <p class="hint">집 와이파이를 저장하면 시간도 자동으로 맞아요. 안 되면 마음약속 와이파이가 그대로 켜져 있어요.</p>
+      <label class="f">와이파이 이름</label>
+      <input type="text" id="ssid" placeholder="예: 우리집 와이파이">
+      <label class="f">와이파이 비밀번호</label>
+      <input type="password" id="wpass" placeholder="비밀번호">
+      <button class="btn" id="btnSaveWifi">와이파이 저장하고 다시 시작</button>
+      <button class="btn gray" id="btnClearWifi">저장된 와이파이 지우기 (AP만 쓰기)</button>
+    </div>
+
+    <div class="card">
+      <h2>기기 정보</h2>
+      <div class="kv"><span>기기</span><b>ESP32 약통</b></div>
+      <div class="kv"><span>와이파이 이름</span><b>MindPromise</b></div>
+      <div class="kv"><span>주소</span><b>192.168.4.1</b></div>
+      <div class="kv"><span>소리</span><b>MP3 + 스피커</b></div>
+    </div>
+  </section>
+</div>
+
+<nav>
+  <button data-tab="status" class="on"><span class="ic">●</span>상태</button>
+  <button data-tab="register"><span class="ic">＋</span>약 등록</button>
+  <button data-tab="schedule"><span class="ic">▦</span>시간표</button>
+  <button data-tab="chat"><span class="ic">◯</span>채팅</button>
+  <button data-tab="settings"><span class="ic">⚙</span>설정</button>
+</nav>
+<div class="toast" id="toast"></div>
+<script>
+// ---------- 진짜 DB: /api/status에서 받아온다. 원본은 ESP32(NVS) ----------
+// DB 모양: { medName, pattern, startDate, currentSlot(1~8, 0=모름), soundOn, volume,
+//   alertSlot(1~8, 0=없음), homingFailed, mp3Checked, mp3Error,
+//   now, today, todayLine, nextText, nextMed, todayTakenText, courseText, remainText,
+//   time1, time2, slots: [{n, date, time, state, takenAt}], events: [{date, time, slot, text}] }
+let DB = {
+  medName: "", pattern: "1x6", startDate: "", currentSlot: 7,
+  soundOn: true, volume: 20, alertSlot: 0, homingFailed: false,
+  mp3Checked: false, mp3Error: false, now: "--:--", today: "",
+  todayLine: "", nextText: "없음", nextMed: "", todayTakenText: "",
+  courseText: "", remainText: "", time1: "09:00", time2: "19:00",
+  slots: [
+    { n: 1, date: "", time: "", state: "planned", takenAt: "" },
+    { n: 2, date: "", time: "", state: "planned", takenAt: "" },
+    { n: 3, date: "", time: "", state: "planned", takenAt: "" },
+    { n: 4, date: "", time: "", state: "planned", takenAt: "" },
+    { n: 5, date: "", time: "", state: "planned", takenAt: "" },
+    { n: 6, date: "", time: "", state: "planned", takenAt: "" },
+    { n: 7, date: "", time: "", state: "rest", takenAt: "" },
+    { n: 8, date: "", time: "", state: "rest", takenAt: "" }
+  ],
+  events: []
+};
+const WEEKDAY = ["일", "월", "화", "수", "목", "금", "토"];
+function fmtDate(d) {
+  return (d.getMonth() + 1) + "/" + String(d.getDate()).padStart(2, "0") + " (" + WEEKDAY[d.getDay()] + ")";
+}
+function chipFor(s) {
+  if (s.state === "taken") return '<span class="chip taken">먹었어요</span>';
+  if (s.state === "next") return '<span class="chip next">다음 약</span>';
+  if (s.state === "missed") return '<span class="chip missed">놓쳤어요</span>';
+  if (s.state === "rest") return '<span class="chip rest">쉬는 칸</span>';
+  return '<span class="chip plan">예정</span>';
+}
+
+// ---------- 서버에서 상태 받아오기 ----------
+function refreshStatus() {
+  // 입력 중이면 건너뛴다 (입력값이 날아가는 걸 막기 위해)
+  if (document.activeElement && document.activeElement.tagName === "INPUT") return;
+  fetch("/api/status").then(function (r) { return r.json(); }).then(function (d) {
+    DB = d;
+    document.getElementById("todayLine").textContent = d.todayLine || "";
+    document.getElementById("nextDose").textContent = d.nextText || "없음";
+    document.getElementById("nextMed").textContent = d.nextMed || "";
+    document.getElementById("todayTaken").textContent = d.todayTakenText || "";
+    document.getElementById("courseLine").textContent = d.courseText || "";
+    document.getElementById("remainLine").textContent = d.remainText || "";
+    document.getElementById("soundOn").checked = !!d.soundOn;
+    document.getElementById("vol").value = d.volume;
+    document.getElementById("volVal").textContent = d.volume;
+    document.getElementById("homeWarn").style.display = d.homingFailed ? "block" : "none";
+    document.getElementById("mp3Warn").style.display = (d.mp3Checked && d.mp3Error) ? "block" : "none";
+    document.getElementById("mp3Unknown").style.display = (!d.mp3Checked) ? "block" : "none";
+    // 약 등록 탭 입력값 채우기 (서버에 저장된 값)
+    document.getElementById("medName").value = d.medName || "";
+    document.getElementById("startDate").value = d.startDate || "";
+    document.getElementById("time1").value = d.time1 || "09:00";
+    document.getElementById("time2").value = d.time2 || "19:00";
+    setPattern(d.pattern === "2x3" ? "2x3" : "1x6");
+    renderDial(); renderSchedule(); renderPastLog();
+  }).catch(function () { /* 서버 응답 없으면 그대로 둔다 */ });
+}
+function renderPastLog() {
+  const el = document.getElementById("pastLog");
+  el.innerHTML = "";
+  if (!DB.events || DB.events.length === 0) {
+    el.innerHTML = '<p class="hint">아직 기록이 없어요.</p>';
+    return;
+  }
+  DB.events.forEach(function (e) {
+    const kv = document.createElement("div");
+    kv.className = "kv";
+    const a = document.createElement("span");
+    a.textContent = e.date + " " + e.time + " · " + e.slot + "번 칸";
+    const b = document.createElement("b");
+    b.textContent = e.text;
+    b.style.color = e.text === "먹었어요" ? "var(--green)" : "var(--red)";
+    kv.appendChild(a); kv.appendChild(b);
+    el.appendChild(kv);
+  });
+}
+function post(path, body) {
+  return fetch(path, { method: "POST", headers: { "Content-Type": "application/x-www-form-urlencoded" }, body: body });
+}
+function toast(msg) {
+  const t = document.getElementById("toast");
+  t.textContent = msg; t.style.display = "block";
+  clearTimeout(t._h);
+  t._h = setTimeout(function () { t.style.display = "none"; }, 2200);
+}
+
+// ---------- 탭 ----------
+function showTab(name) {
+  document.querySelectorAll(".tab").forEach(function (s) { s.classList.toggle("on", s.id === "tab-" + name); });
+  document.querySelectorAll("nav button").forEach(function (b) { b.classList.toggle("on", b.dataset.tab === name); });
+  window.scrollTo(0, 0);
+}
+document.querySelectorAll("nav button").forEach(function (b) {
+  b.addEventListener("click", function () { showTab(b.dataset.tab); });
+});
+
+// ---------- 8칸 원형 그림: 1번이 위쪽 입구, 시계방향으로 8번 ----------
+function renderDial() {
+  const dial = document.getElementById("dial");
+  dial.querySelectorAll(".dot").forEach(function (d) { d.remove(); });
+  DB.slots.forEach(function (s) {
+    const a = (-90 + (s.n - 1) * 45) * Math.PI / 180;
+    const x = 110 + 84 * Math.cos(a), y = 110 + 84 * Math.sin(a);
+    const d = document.createElement("div");
+    d.className = "dot" + (s.n === DB.currentSlot ? " cur" : "") +
+      (s.state === "taken" ? " taken" : "") + (s.state === "next" ? " next" : "") +
+      (s.state === "rest" ? " rest" : "");
+    d.style.left = x + "px"; d.style.top = y + "px";
+    d.textContent = s.n;
+    dial.appendChild(d);
+  });
+  const cs = DB.currentSlot;
+  document.getElementById("curSlot").textContent = cs >= 1 ? cs : "?";
+  const cur = cs >= 1 ? DB.slots[cs - 1] : null;
+  document.getElementById("curSlotDesc").textContent = !cur ? "위치를 몰라요. 전원을 껐다 켜보세요."
+    : (cur.state === "rest" ? "쉬는 칸에 있어요" : (cur.n + "번 칸에 있어요"));
+  document.getElementById("dialCenter").textContent = cs >= 1 ? cs + "번" : "?";
+  document.getElementById("dialCenterSub").textContent = !cur ? "원점 실패"
+    : (({ rest: "쉬는 칸", taken: "먹었어요", next: "다음 약", missed: "놓쳤어요", planned: "예정" })[cur.state] || "");
+  const box = document.getElementById("alertBox");
+  if (DB.alertSlot) {
+    document.getElementById("alertTitle").textContent = DB.alertSlot + "번 칸 약 먹을 시간이에요";
+    box.style.display = "block";
+  } else {
+    box.style.display = "none";
+  }
+}
+
+// ---------- 시간표 ----------
+function renderSchedule() {
+  const el = document.getElementById("scheduleList");
+  el.innerHTML = "";
+  DB.slots.forEach(function (s) {
+    const row = document.createElement("div");
+    row.className = "slotrow";
+    const num = document.createElement("div");
+    num.className = "num" + (s.n === DB.currentSlot ? " cur" : "") + (s.state === "rest" ? " rest" : "");
+    num.textContent = s.n;
+    const info = document.createElement("div");
+    info.className = "info";
+    const t = document.createElement("div");
+    t.className = "t";
+    t.textContent = s.state === "rest" ? "쉬는 칸" : (DB.medName + " 1알");
+    const sub = document.createElement("div");
+    sub.className = "s";
+    sub.textContent = s.state === "rest" ? "비워둠 · 먹는 시간이 아닐 때 여기에 멈춰요"
+      : (s.date + " " + s.time + (s.state === "taken" && s.takenAt ? " · " + s.takenAt + "에 먹었어요" : ""));
+    info.appendChild(t); info.appendChild(sub);
+    row.appendChild(num); row.appendChild(info);
+    const chip = document.createElement("span");
+    chip.innerHTML = chipFor(s);
+    row.appendChild(chip);
+    if (s.state !== "rest") {
+      const act = document.createElement("div");
+      act.style.cssText = "flex-basis:100%;display:flex;gap:8px";
+      const b = document.createElement("button");
+      b.className = "btn small gray"; b.textContent = "이 칸으로 돌리기"; b.style.flex = "1";
+      b.addEventListener("click", function () {
+        post("/api/rotate", "slot=" + (s.n - 1)).then(function () {
+          refreshStatus();
+          toast(s.n + "번 칸으로 돌리는 중이에요");
+        });
+      });
+      act.appendChild(b); row.appendChild(act);
+    }
+    el.appendChild(row);
+  });
+  if (DB.startDate) {
+    const st = new Date(DB.startDate + "T00:00:00");
+    const en = new Date(st); en.setDate(en.getDate() + (DB.pattern === "1x6" ? 5 : 2));
+    const mmdd = function (d) { return (d.getMonth() + 1) + "/" + String(d.getDate()).padStart(2, "0"); };
+    document.getElementById("scheduleSub").textContent =
+      DB.medName + " · " + (DB.pattern === "1x6" ? "하루 1알 × 6일" : "하루 2알 × 3일") +
+      " (" + mmdd(st) + " ~ " + mmdd(en) + ")";
+  } else {
+    document.getElementById("scheduleSub").textContent = "약을 아직 등록 안 했어요";
+  }
+}
+
+// ---------- 약 등록 미리보기 ----------
+function dosePlan() {
+  const sv = document.getElementById("startDate").value;
+  if (!sv) return [];
+  const start = new Date(sv + "T00:00:00");
+  const t1 = document.getElementById("time1").value || "09:00";
+  const t2 = document.getElementById("time2").value || "19:00";
+  const plan = [];
+  if (DB.pattern === "1x6") {
+    for (let i = 0; i < 6; i++) {
+      const d = new Date(start); d.setDate(d.getDate() + i);
+      plan.push({ n: i + 1, date: fmtDate(d), time: t1 });
+    }
+  } else {
+    for (let i = 0; i < 3; i++) {
+      const d = new Date(start); d.setDate(d.getDate() + i);
+      plan.push({ n: i * 2 + 1, date: fmtDate(d), time: t1 });
+      plan.push({ n: i * 2 + 2, date: fmtDate(d), time: t2 });
+    }
+  }
+  return plan;
+}
+function renderPreview() {
+  const el = document.getElementById("previewList");
+  el.innerHTML = "";
+  dosePlan().forEach(function (p) {
+    const kv = document.createElement("div");
+    kv.className = "kv";
+    const a = document.createElement("span"); a.textContent = p.n + "번 칸";
+    const b = document.createElement("b"); b.textContent = p.date + " " + p.time;
+    kv.appendChild(a); kv.appendChild(b);
+    el.appendChild(kv);
+  });
+  const rest = document.createElement("div");
+  rest.className = "kv";
+  const a = document.createElement("span"); a.textContent = "7·8번 칸";
+  const b = document.createElement("b"); b.textContent = "쉬는 칸 (비워둠)";
+  rest.appendChild(a); rest.appendChild(b);
+  el.appendChild(rest);
+}
+function setPattern(p) {
+  DB.pattern = p;
+  document.getElementById("pat1").classList.toggle("sel", p === "1x6");
+  document.getElementById("pat2").classList.toggle("sel", p === "2x3");
+  document.getElementById("time2").style.display = p === "2x3" ? "block" : "none";
+  document.getElementById("time2Hint").style.display = p === "2x3" ? "block" : "none";
+  renderPreview();
+}
+document.getElementById("pat1").addEventListener("click", function () { setPattern("1x6"); });
+document.getElementById("pat2").addEventListener("click", function () { setPattern("2x3"); });
+document.querySelectorAll(".tpl").forEach(function (t) {
+  t.addEventListener("click", function () {
+    document.querySelectorAll(".tpl").forEach(function (x) { x.classList.remove("sel"); });
+    t.classList.add("sel");
+    document.getElementById("medName").value = t.dataset.med;
+  });
+});
+["startDate", "time1", "time2"].forEach(function (id) {
+  document.getElementById(id).addEventListener("change", renderPreview);
+});
+document.getElementById("btnSaveMed").addEventListener("click", function () {
+  const name = document.getElementById("medName").value.trim();
+  const sd = document.getElementById("startDate").value;
+  if (!name) { toast("약 이름을 먼저 입력해 주세요"); return; }
+  if (!sd) { toast("첫날을 먼저 골라 주세요"); return; }
+  const body = "medName=" + encodeURIComponent(name)
+    + "&pattern=" + encodeURIComponent(DB.pattern)
+    + "&startDate=" + encodeURIComponent(sd)
+    + "&time1=" + encodeURIComponent(document.getElementById("time1").value || "09:00")
+    + "&time2=" + encodeURIComponent(document.getElementById("time2").value || "19:00");
+  post("/api/register", body).then(function (r) { return r.text(); }).then(function (t) {
+    if (t !== "ok") { toast(t || "저장 실패"); return; }
+    toast("저장했어요");
+    refreshStatus();
+    showTab("schedule");
+  });
+});
+
+// ---------- 상태 탭 동작 ----------
+document.getElementById("btnDemo").addEventListener("click", function () {
+  post("/api/demo", "").then(function () {
+    refreshStatus();
+    toast("다음 칸으로 돌리고 소리를 내요");
+  });
+});
+document.getElementById("btnTakenAlert").addEventListener("click", function () {
+  const n = DB.alertSlot;
+  if (!n) return;
+  post("/api/taken", "slot=" + (n - 1)).then(function () {
+    refreshStatus();
+    toast("먹었다고 기록했어요. 쉬는 칸으로 돌아가요");
+  });
+});
+document.getElementById("btnSnooze").addEventListener("click", function () {
+  post("/api/snooze", "").then(function () {
+    refreshStatus();
+    toast("10분 뒤에 다시 알려드릴게요");
+  });
+});
+document.getElementById("btnRotateRest").addEventListener("click", function () {
+  post("/api/rotate", "slot=6").then(function () {
+    refreshStatus();
+    toast("7번(쉬는 칸)으로 돌렸어요");
+  });
+});
+
+// ---------- 설정 탭 ----------
+document.getElementById("vol").addEventListener("input", function (e) {
+  document.getElementById("volVal").textContent = e.target.value;
+});
+document.getElementById("btnSaveSound").addEventListener("click", function () {
+  const on = document.getElementById("soundOn").checked ? 1 : 0;
+  const v = document.getElementById("vol").value;
+  post("/api/sound", "on=" + on + "&volume=" + v).then(function () { toast("소리를 저장했어요"); });
+});
+document.getElementById("btnTestSound").addEventListener("click", function () {
+  post("/api/test-sound", "").then(function (r) { return r.text(); }).then(function (t) {
+    toast(t);
+    refreshStatus();
+  });
+});
+document.getElementById("btnSync").addEventListener("click", function () {
+  post("/api/sync", "").then(function (r) { return r.text(); }).then(function (t) {
+    document.getElementById("timeMsg").textContent = t;
+    refreshStatus();
+    toast("시간을 맞췄어요");
+  });
+});
+document.getElementById("btnManual").addEventListener("click", function () {
+  const t = document.getElementById("manualTime").value;
+  if (!t) { document.getElementById("timeMsg").textContent = "시간을 먼저 골라 주세요."; return; }
+  post("/api/manual-time", "time=" + encodeURIComponent(t)).then(function (r) { return r.text(); }).then(function (m) {
+    document.getElementById("timeMsg").textContent = m;
+    refreshStatus();
+    toast("시간을 맞췄어요");
+  });
+});
+document.getElementById("btnClearWifi").addEventListener("click", function () {
+  post("/api/wifi", "ssid=&pass=").then(function () { toast("지웠어요. 약통이 다시 시작해요 (AP만 사용)"); });
+});
+document.getElementById("btnSaveWifi").addEventListener("click", function () {
+  const s = document.getElementById("ssid").value.trim();
+  if (!s) { toast("와이파이 이름을 먼저 입력해 주세요"); return; }
+  post("/api/wifi", "ssid=" + encodeURIComponent(s) + "&pass=" + encodeURIComponent(document.getElementById("wpass").value))
+    .then(function () { toast("저장했어요. 약통이 다시 시작해요"); });
+});
+
+// ---------- AI 채팅: DB 기록으로만 답한다 (규칙 기반; 진짜 AI 연결은 폰이 Gemini API로, V2) ----------
+function replyFor(q) {
+  const base = " (" + (DB.today ? DB.today + " " : "") + (DB.now || "") + " 기준)";
+  if (/두 배|두배|두 번|두번/.test(q)) return "두 배로 먹지 마세요. 의사나 약사에게 물어보세요.";
+  if (/먹어도 돼|끊어|끊어도|효능|효과|부작용|괜찮아/.test(q)) return "그건 기록으로 답할 수 없어요. 약사나 의사에게 물어보세요.";
+  const takenToday = DB.slots.filter(function (s) { return s.state === "taken" && s.date === DB.today; });
+  const next = DB.slots.find(function (s) { return s.state === "next"; });
+  const missed = DB.slots.filter(function (s) { return s.state === "missed"; });
+  if (/오늘/.test(q) && /먹었/.test(q)) {
+    if (takenToday.length > 0) {
+      const s = takenToday[0];
+      return "기록에 따르면 오늘(" + DB.today + ") " + s.n + "번 칸 약은 " + (s.takenAt || s.time) + "에 먹었다고 기록됐어요." + base;
+    }
+    return "기록에 따르면 오늘(" + DB.today + ") 먹었다고 기록된 약이 없어요." + base;
+  }
+  if (/다음/.test(q)) {
+    if (next) return "기록에 따르면 다음 약은 " + next.date + " " + next.time + ", " + next.n + "번 칸 " + DB.medName + " 1알이에요." + base;
+    return "기록에 따르면 남은 약이 없어요. 다시 채워 주세요." + base;
+  }
+  if (/놓쳤|놓친/.test(q)) {
+    if (missed.length === 0) return "기록에 따르면 놓친 약이 없어요." + base;
+    return "기록에 따르면 " + missed.map(function (s) { return s.date + " " + s.time + " " + s.n + "번 칸"; }).join(", ") + " 약을 놓쳤어요." + base;
+  }
+  if (/이번|기록|요약/.test(q)) {
+    const taken = DB.slots.filter(function (s) { return s.state === "taken"; }).length;
+    const total = DB.slots.filter(function (s) { return s.state !== "rest"; }).length;
+    return "기록에 따르면 이번 약통은 " + total + "번 중 " + taken + "번 먹었고, " + missed.length + "번 놓쳤어요." + (next ? " 다음은 " + next.date + " " + next.time + ", " + next.n + "번 칸이에요." : "") + base;
+  }
+  const m = q.match(/(\d)번/);
+  if (/돌려/.test(q) && m) {
+    const n = parseInt(m[1], 10);
+    post("/api/rotate", "slot=" + (n - 1)).then(function () { refreshStatus(); });
+    return n + "번 칸으로 돌릴게요.";
+  }
+  return "기록에 있는 것만 답할 수 있어요. '오늘 약 먹었어?'나 '다음 약 언제야?'처럼 물어봐 주세요.";
+}
+function addMsg(who, text) {
+  const el = document.createElement("div");
+  el.className = "msg " + who;
+  el.textContent = text; // textContent만 쓴다 (XSS 방지)
+  if (who === "ai") {
+    const ts = document.createElement("span");
+    ts.className = "ts"; ts.textContent = "12/10 16:20 기준";
+    el.appendChild(ts);
+  }
+  document.getElementById("msgs").appendChild(el);
+  el.scrollIntoView({ block: "nearest" });
+}
+function ask(q) {
+  if (!q.trim()) return;
+  addMsg("me", q);
+  document.getElementById("chatInput").value = "";
+  setTimeout(function () { addMsg("ai", replyFor(q)); }, 500);
+}
+document.getElementById("btnSend").addEventListener("click", function () {
+  ask(document.getElementById("chatInput").value);
+});
+document.getElementById("chatInput").addEventListener("keydown", function (e) {
+  if (e.key === "Enter") ask(e.target.value);
+});
+["오늘 약 먹었어?", "다음 약 언제야?", "놓친 약 있어?", "이 약 두 배로 먹어도 돼?"].forEach(function (q) {
+  const b = document.createElement("button");
+  b.type = "button"; b.textContent = q;
+  b.addEventListener("click", function () { ask(q); });
+  document.getElementById("quick").appendChild(b);
+});
+addMsg("ai", "안녕하세요. 기록에 있는 내용으로만 대답해요. 오늘 약 먹었는지, 다음 약이 언제인지 물어봐 주세요.");
+
+// ---------- 시작 ----------
+// 페이지가 열리면 폰 시간을 ESP32에 보내서 시간을 맞춘다 (RTC가 없어서 필요).
+fetch("/api/time", {
+  method: "POST",
+  headers: { "Content-Type": "application/x-www-form-urlencoded" },
+  body: "epoch=" + Math.floor(Date.now() / 1000)
+}).catch(function () {});
+renderDial();
+renderSchedule();
+renderPreview();
+refreshStatus();
+setInterval(refreshStatus, 5000);
+// 스크린샷용: ?shot=status|alert|register|schedule|chat|settings
+const shot = new URLSearchParams(location.search).get("shot");
+if (shot === "alert") {
+  showTab("status");
+  post("/api/demo", "").then(function () { refreshStatus(); });
+} else if (shot) {
+  showTab(shot);
+}
+</script>
+</body>
+</html>
+)HTML";
+
+
+// ---------- 웹 API ----------
+// 상태 JSON은 문자열 이어붙이기가 아니라 ArduinoJson으로 만든다
+// (약 이름에 "가 들어가도 JSON이 안 깨진다).
+String statusJson() {
+  JsonDocument doc;
+  doc["schemaVersion"] = 1;
+  doc["now"] = nowStr();
+  String today = todayStr();
+  doc["today"] = today != "" ? dateShort(today) : "";
+  doc["todayLine"] = today != "" ? (dateLong(today) + " · 지금 " + nowStr())
+                                 : "시간을 확인하는 중...";
+  doc["timeValid"] = timeOK();
+  doc["medName"] = medName;
+  doc["pattern"] = pattern;
+  doc["startDate"] = startDate;
+  doc["time1"] = minutesToStr(time1Min);
+  doc["time2"] = minutesToStr(time2Min);
+  doc["currentSlot"] = currentSlot + 1;   // 1~8, 모르면 0
+  doc["soundOn"] = soundOn;
+  doc["volume"] = volumeLevel;
+  doc["alertSlot"] = (alertSlot >= 0 && !alertSnoozed) ? (alertSlot + 1) : 0;
+  doc["homingFailed"] = homingFailed;
+  doc["mp3Checked"] = mp3Checked;
+  doc["mp3Error"] = mp3Error;
+
+  time_t nowEp = timeOK() ? time(nullptr) : 0;
+  int nextIdx = nextDoseIndex(nowEp);
+  if (nextIdx >= 0) {
+    doc["nextText"] = String(nextIdx + 1) + "번 칸 · " +
+                      dateShort(doses[nextIdx].date) + " " + minutesToStr(doses[nextIdx].minutes);
+    doc["nextMed"] = medName + " 1알";
+  } else {
+    doc["nextText"] = "없음";
+    doc["nextMed"] = medName;
+  }
+
+  // 오늘 먹었는지
+  String takenTxt = "아직 안 먹었어요";
+  for (int i = 0; i < DOSE_COUNT; i++) {
+    if (doses[i].taken && doses[i].date == today) {
+      takenTxt = "먹었어요 (" + String(i + 1) + "번 칸, " +
+                 minutesToStr(doses[i].takenAt) + ")";
+      break;
+    }
+  }
+  doc["todayTakenText"] = takenTxt;
+
+  // 이번 약통
+  if (startDate != "") {
+    String en = dateAdd(startDate, pattern == "2x3" ? 2 : 5);
+    doc["courseText"] = String(pattern == "2x3" ? "하루 2알 × 3일" : "하루 1알 × 6일") +
+                        " (" + mmdd(startDate) + " ~ " + mmdd(en) + ")";
+  } else {
+    doc["courseText"] = "약을 아직 등록 안 했어요";
+  }
+  int remain = 0;
+  for (int i = 0; i < DOSE_COUNT; i++) {
+    if (!doses[i].taken && doses[i].date != "") remain++;
+  }
+  doc["remainText"] = String(remain) + "번 남았어요";
+
+  JsonArray slots = doc["slots"].to<JsonArray>();
+  for (int i = 0; i < SLOT_COUNT; i++) {
+    JsonObject s = slots.add<JsonObject>();
+    s["n"] = i + 1;
+    if (i < DOSE_COUNT) {
+      s["date"] = doses[i].date != "" ? dateShort(doses[i].date) : "";
+      s["time"] = minutesToStr(doses[i].minutes);
+      s["state"] = slotState(i, nowEp, nextIdx);
+      s["takenAt"] = doses[i].takenAt >= 0 ? minutesToStr(doses[i].takenAt) : "";
+    } else {
+      s["date"] = "";
+      s["time"] = "";
+      s["state"] = "rest";
+      s["takenAt"] = "";
+    }
+  }
+
+  JsonArray evs = doc["events"].to<JsonArray>();
+  for (int i = 0; i < eventCount && i < 6; i++) {
+    JsonObject e = evs.add<JsonObject>();
+    e["date"] = dateShort(events[i].date);
+    e["time"] = minutesToStr(events[i].minutes);
+    e["slot"] = events[i].slot;
+    e["text"] = events[i].type == 'T' ? "먹었어요" : "놓쳤어요";
+  }
+
+  String out;
+  serializeJson(doc, out);
+  return out;
+}
+
+void handleRoot() {
+  server.send(200, "text/html; charset=utf-8", PAGE_HTML);
+}
+
+void handleStatus() {
+  server.send(200, "application/json", statusJson());
+}
+
+void handleRegister() {
+  String name = server.arg("medName");
+  String pat = server.arg("pattern");
+  String sd = server.arg("startDate");
+  int t1 = strToMinutes(server.arg("time1"));
+  int t2 = strToMinutes(server.arg("time2"));
+  if (name.length() == 0 || name.length() > 40) {
+    server.send(400, "text/plain", "약 이름을 입력해 주세요");
+    return;
+  }
+  if (pat != "1x6" && pat != "2x3") {
+    server.send(400, "text/plain", "패턴이 이상해요");
+    return;
+  }
+  if (!validDateStr(sd)) {
+    server.send(400, "text/plain", "첫날이 이상해요");
+    return;
+  }
+  if (t1 < 0) {
+    server.send(400, "text/plain", "먹는 시간이 이상해요");
+    return;
+  }
+  if (pat == "2x3") {
+    if (t2 < 0) {
+      server.send(400, "text/plain", "저녁 시간이 이상해요");
+      return;
+    }
+    if (t1 == t2) {
+      server.send(400, "text/plain", "아침·저녁 시간이 같아요");
+      return;
+    }
+  }
+  medName = name;
+  pattern = pat;
+  startDate = sd;
+  time1Min = t1;
+  time2Min = t2 < 0 ? 19 * 60 : t2;
+  applyCourse();
+  saveSettings();
+  goRest();
+  server.send(200, "text/plain", "ok");
+}
+
+void handleTaken() {
+  int slot = server.arg("slot").toInt();
+  if (slot < 0 || slot >= SLOT_COUNT) { server.send(400, "text/plain", "bad slot"); return; }
+  markTaken(slot);
+  server.send(200, "text/plain", "ok");
+}
+
+void handleRotate() {
+  int slot = server.arg("slot").toInt();
+  if (slot < 0 || slot >= SLOT_COUNT) { server.send(400, "text/plain", "bad slot"); return; }
+  rotateToSlot(slot);
+  server.send(200, "text/plain", "ok");
+}
+
+void handleSnooze() {
+  if (alertSlot >= 0) {
+    alertSnoozed = true;
+    lastRemindMs = millis();  // 지금부터 10분 뒤에 다시 알림
+  }
+  server.send(200, "text/plain", "ok");
+}
+
+void handleSound() {
+  soundOn = server.arg("on") == "1";
+  volumeLevel = server.arg("volume").toInt();
+  if (volumeLevel < 0) volumeLevel = 0;
+  if (volumeLevel > 30) volumeLevel = 30;
+  saveSettings();
+  server.send(200, "text/plain", "ok");
+}
+
+void handleTestSound() {
+  bool ok = playReminder();
+  server.send(200, "text/plain",
+              ok ? "소리가 났어요"
+                 : "소리가 안 나요. SD카드와 스피커를 확인해 주세요.");
+}
+
+void handleSync() {
+  configTime(KST_OFFSET, 0, "pool.ntp.org", "time.google.com");
+  struct tm t;
+  bool ok = false;
+  unsigned long start = millis();
+  while (millis() - start < 5000) {  // NTP 응답은 2~5초 걸릴 수 있다
+    stepper.run();  // 기다리는 동안 모터도 돌린다
+    if (getLocalTime(&t, 0)) { ok = true; break; }
+    delay(100);
+  }
+  if (ok) {
+    timeValid = true;
+    server.send(200, "text/plain", "시간을 맞췄어요: " + nowStr());
+  } else {
+    server.send(200, "text/plain", "시간을 못 받았어요. 와이파이를 확인해 주세요.");
+  }
+}
+
+void handleManualTime() {
+  String t = server.arg("time");
+  int m = strToMinutes(t);
+  if (m < 0) { server.send(400, "text/plain", "시간 형식이 이상해요"); return; }
+  struct tm tmv = {0};
+  if (!getLocalTime(&tmv, 0)) {
+    // 시간을 아직 한 번도 못 받았으면 날짜를 모른다. 등록된 약 첫날을 날짜로 쓴다.
+    String d = startDate != "" ? startDate : "2026-12-10";
+    tmv.tm_year = d.substring(0, 4).toInt() - 1900;
+    tmv.tm_mon = d.substring(5, 7).toInt() - 1;
+    tmv.tm_mday = d.substring(8, 10).toInt();
+  }
+  tmv.tm_hour = m / 60;
+  tmv.tm_min = m % 60;
+  tmv.tm_sec = 0;
+  time_t tt = mktime(&tmv);
+  struct timeval tv = { .tv_sec = tt, .tv_usec = 0 };
+  settimeofday(&tv, nullptr);
+  timeValid = true;
+  server.send(200, "text/plain", "시간을 " + t + "(으)로 맞췄어요");
+}
+
+void handleTime() {
+  // 폰이 페이지 열 때 Date.now()/1000(epoch 초)를 보낸다.
+  // RTC가 없어서 이게 주 시간 맞춤 수단이다.
+  long epoch = server.arg("epoch").toInt();
+  if (epoch < 1700000000L || epoch > 2000000000L) {
+    server.send(400, "text/plain", "epoch 이상함");
+    return;
+  }
+  struct timeval tv = { .tv_sec = (time_t)epoch, .tv_usec = 0 };
+  settimeofday(&tv, nullptr);
+  timeValid = true;
+  server.send(200, "text/plain", "ok");
+}
+
+void handleWifi() {
+  String ssid = server.arg("ssid");
+  String pass = server.arg("pass");
+  prefs.begin("mindpromise", false);
+  prefs.putString("ssid", ssid);
+  prefs.putString("pass", pass);
+  prefs.end();
+  server.send(200, "text/plain", "ok");
+  delay(500);
+  ESP.restart();
+}
+
+void handleDemo() {
+  if (alertSlot >= 0) {
+    server.send(200, "text/plain", "already alerting");
+    return;
+  }
+  time_t nowEp = timeOK() ? time(nullptr) : 0;
+  int next = nextDoseIndex(nowEp);
+  int slot = next >= 0 ? next : 0;  // 등록된 약이 없으면 1번 칸으로
+  rotateToSlot(slot);
+  alertSlot = slot;
+  demoAlert = true;  // checkAlerts가 이 알림을 끄지 않는다
+  alertSnoozed = false;
+  lastRemindMs = millis();
+  playReminder();
+  server.send(200, "text/plain", "ok");
+}
+
+// ---------- 시작 ----------
+void setup() {
+  Serial.begin(115200);
+  Serial.println("MindPromise start");
+
+  // 시간대만 먼저 설정한다 (NTP는 와이파이가 붙으면 백그라운드로 받는다)
+  configTime(KST_OFFSET, 0, "pool.ntp.org", "time.google.com");
+
+  pinMode(PIN_ENABLE, OUTPUT);
+  digitalWrite(PIN_ENABLE, LOW);  // 드라이버 켜두기 (홀딩 토크 유지 — 끄면 약통이 손에 밀려 돌아간다)
+  pinMode(PIN_HOME, INPUT_PULLUP);
+  pinMode(PIN_DF_BUSY, INPUT_PULLUP);
+  pinMode(PIN_BTN_OK, INPUT_PULLUP);
+  pinMode(PIN_BTN_SNOOZE, INPUT_PULLUP);
+
+  stepper.setMaxSpeed(800);
+  stepper.setAcceleration(400);
+  stepper.setCurrentPosition(0);
+
+  // MP3 모듈
+  // begin() 반환값은 믿지 않는다. ACK를 끄면 라이브러리 구조상 항상 true다.
+  // 진짜 확인은 playReminder()에서 BUSY 핀으로 한다.
+  Serial2.begin(9600, SERIAL_8N1, PIN_DF_RX, PIN_DF_TX);
+  mp3.begin(Serial2, false, false);
+
+  loadSettings();
+  mp3.volume(volumeLevel);
+
+  // 와이파이: AP는 항상 켠다. 저장된 집 와이파이가 있으면 5초까지만 붙어본다.
+  // 안 되면 STA를 끊어서 AP가 흔들리지 않게 한다. 전시장 기본은 AP만.
+  WiFi.mode(WIFI_AP_STA);
+  WiFi.softAP(AP_NAME, AP_PASS);
+  prefs.begin("mindpromise", true);
+  String ssid = prefs.getString("ssid", "");
+  String pass = prefs.getString("pass", "");
+  prefs.end();
+  if (ssid.length() > 0) {
+    WiFi.begin(ssid.c_str(), pass.c_str());
+    unsigned long t0 = millis();
+    while (WiFi.status() != WL_CONNECTED && millis() - t0 < 5000) delay(200);
+    if (WiFi.status() == WL_CONNECTED) {
+      Serial.print("WiFi connected: ");
+      Serial.println(WiFi.localIP());
+      struct tm nt;
+      unsigned long nt0 = millis();
+      while (millis() - nt0 < 3000) {
+        if (getLocalTime(&nt, 0)) { timeValid = true; break; }
+        delay(100);
+      }
+    } else {
+      WiFi.disconnect();  // STA 시도 중단 — AP 채널이 흔들리지 않게
+      Serial.println("WiFi connect failed, AP only");
+    }
+  }
+  Serial.print("AP IP: ");
+  Serial.println(WiFi.softAPIP());
+
+  // 웹 서버
+  server.on("/", handleRoot);
+  server.on("/api/status", handleStatus);
+  server.on("/api/register", HTTP_POST, handleRegister);
+  server.on("/api/taken", HTTP_POST, handleTaken);
+  server.on("/api/rotate", HTTP_POST, handleRotate);
+  server.on("/api/snooze", HTTP_POST, handleSnooze);
+  server.on("/api/sound", HTTP_POST, handleSound);
+  server.on("/api/test-sound", HTTP_POST, handleTestSound);
+  server.on("/api/sync", HTTP_POST, handleSync);
+  server.on("/api/manual-time", HTTP_POST, handleManualTime);
+  server.on("/api/time", HTTP_POST, handleTime);
+  server.on("/api/wifi", HTTP_POST, handleWifi);
+  server.on("/api/demo", HTTP_POST, handleDemo);
+  server.begin();
+  Serial.println("Web server started");
+
+  // 원점 찾기 (실패하면 currentSlot = -1, 화면에 경고 표시)
+  doHoming();
+  // 부팅 후에는 쉬는 칸(7번)에 머문다
+  if (!homingFailed) goRest();
+  // ENABLE은 계속 LOW로 둔다 (홀딩 토크 유지). 발열은 A4988 Vref를 낮춰서 잡는다.
+  Serial.println("Ready");
+}
+
+// ---------- 반복 ----------
+void loop() {
+  server.handleClient();
+  stepper.run();
+
+  // 회전이 끝나면 지금 칸을 갱신한다
+  if (!stepper.isRunning() && targetSlot >= 0) {
+    currentSlot = targetSlot;
+    targetSlot = -1;
+    // 회전 중이라 쉬는 칸으로 못 갔으면 지금 간다
+    if (returnToRest) {
+      returnToRest = false;
+      rotateToSlot(REST_SLOT);
+    }
+  }
+
+  // 5초마다 알림/놓침 확인
+  static unsigned long lastCheck = 0;
+  if (millis() - lastCheck > 5000) {
+    lastCheck = millis();
+    checkAlerts();
+  }
+
+  // 물리 버튼: 먹었어요 확인 (알림 중인 칸) — delay 없이 millis 디바운스
+  static unsigned long lastOkMs = 0;
+  if (digitalRead(PIN_BTN_OK) == LOW && millis() - lastOkMs > 300) {
+    lastOkMs = millis();
+    if (alertSlot >= 0) markTaken(alertSlot);
+  }
+
+  // 물리 버튼: 10분 뒤 다시 알림
+  static unsigned long lastSnzMs = 0;
+  if (digitalRead(PIN_BTN_SNOOZE) == LOW && millis() - lastSnzMs > 300) {
+    lastSnzMs = millis();
+    if (alertSlot >= 0) {
+      alertSnoozed = true;
+      lastRemindMs = millis();
+    }
+  }
+}
